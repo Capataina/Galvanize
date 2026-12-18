@@ -1,0 +1,20 @@
+[package]
+name = "galv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "galv"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+galv-core.workspace = true
+galv-engine.workspace = true
+galv-passes.workspace = true
+galv-ui.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

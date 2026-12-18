@@ -1,6 +1,6 @@
 # Galvanize (`galv`)
 
-> **Day-0 architecture baseline** — repository and issue roadmap are live; implementation starts once the empirical baseline profiler is verified against real Rust workspaces.
+> **Wave 1 live (`--fuse-bins`)** — the 5-crate modular engine, visual terminal UI, and Pass #1 (`--fuse-bins`) are implemented and verified with exact test/doctest parity. Passes `#3`–`#8`, `galv matrix` (`#9`), `galv init` (`#10`), and `galv optimize` (`#11`) are tracked on GitHub Issues.
 
 A modular, Cargo-native build, run, and test accelerator for Rust. **Galvanize** (CLI & crate name: **`galv`**, `cargo galv`) eliminates Rust's static-AOT edit/test tax across `cargo build`, `cargo run`, and `cargo test` through independent, composable optimization passes — and ships **`galv optimize`** to profile a workspace and automatically select the fastest, semantically safe combination for that repo.
 
@@ -89,9 +89,32 @@ Linux (`x86_64`/`aarch64` ELF, `userfaultfd`, `seccomp`, `overlayfs`, `vDSO`) is
 - **`fork()`-based worker preloading (Rails `Spring` / `pytest-fast` pattern):** Rejected as a general test isolation primitive because `fork()` corrupts multi-threaded runtimes (`tokio`), open sockets, and C-extension mutexes.
 - **Heuristic / ML-based test skipping:** Rejected because a single silent false green destroys developer trust; `--memoize` operates strictly fail-closed on verified IR hashes and recorded syscall manifests.
 
+## Workspace Architecture (5-Crate Lego Pipeline)
+
+Every pass plugs into one shared, pass-agnostic execution lifecycle in `galv-engine` so adding Passes `#2`–`#7` and `galv matrix` (`#9`) requires zero duplication of Cargo, linker, timing, or parity plumbing:
+
+```text
+crates/
+├ galv-core/    # Pure contracts & telemetry: OptimizationPass, PassId, WorkspaceGraph, RunMetrics, GalvConfig
+├ galv-engine/  # Shared pipeline runner, Cargo/doctest harness, multi-call linker/rustc shims, --compare bench
+├ galv-passes/  # PassRegistry + independent pass plugins (fuse_bins.rs + fuse_bins/{...})
+├ galv-ui/      # Pure ANSI / NO_COLOR terminal views (phase bars, aligned breakdown table, fusion summary)
+└ galv-cli/     # Thin `galv` binary + E2E integration suite
+```
+
+All generated artifacts, shims, and isolated compare targets live strictly under `target/galv/` (wiped automatically by `cargo clean`).
+
+### Build, Test & Verify
+
+```sh
+just lint      # cargo fmt --check + cargo clippy --workspace --all-targets -- -D warnings
+just test      # cargo test --workspace (unit + synthetic E2E fixtures)
+just dogfood   # builds galv and runs `galv test --fuse-bins --compare` on Galvanize itself
+```
+
 ## Roadmap
 
 Tracked via GitHub Issues on [`Capataina/Galvanize`](https://github.com/Capataina/Galvanize/issues):
 
-- **Core Foundation:** `galv` CLI, `OptimizationPass` trait, Cargo hook shims, `galv optimize` profiler & visual terminal output.
-- **Seven Independent Pass Modules:** One standalone issue per pass (`--fuse-bins`, `--zero-link`, `--stream`, `--memoize`, `--mmu-rollback`, `--hot-patch`, `--warp-time`), designed to be built, benchmarked, and toggled independently.
+- **Core & Orchestration:** `#1` Day-1 Core & UI *(Wave 1)*, `#9` `galv matrix` (combinatorial pass-matrix verifier & empirical winner selector), `#10` `galv init` (drop-in Cargo hooks), `#11` `galv optimize` (predictive AST/runtime auto-planner).
+- **Seven Independent Pass Modules:** `#2` `--fuse-bins` *(Wave 1)*, `#3` `--zero-link`, `#4` `--stream`, `#5` `--memoize`, `#6` `--mmu-rollback`, `#7` `--hot-patch`, `#8` `--warp-time`.

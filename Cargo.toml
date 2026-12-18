@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/galv-core",
+    "crates/galv-engine",
+    "crates/galv-passes",
+    "crates/galv-ui",
+    "crates/galv-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Capataina/Galvanize"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full", "parsing", "visit"] }
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+
+galv-core = { path = "crates/galv-core" }
+galv-engine = { path = "crates/galv-engine" }
+galv-passes = { path = "crates/galv-passes" }
+galv-ui = { path = "crates/galv-ui" }
