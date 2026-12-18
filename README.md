@@ -39,13 +39,19 @@ Rust's static ahead-of-time (AOT) compilation model produces ideal production bi
 
 Galvanize attacks this lifecycle as one composable pipeline of independent passes so every repo can run only the passes that measurably speed it up with exact 1-for-1 per-test parity.
 
-## What Ships in `v0.1.0` (`--fuse-bins`)
+## What Ships Today (`v0.3.0-dev`: Passes `#1`–`#3` + `galv matrix`)
 
-- **Adaptive sharded integration-test fusion (`--fuse-bins`, `--fuse-shards auto|N`):** AST-audits every `tests/*.rs` file (including recursive `#[path = "..."]` modules and Cargo feature resolution), partitions compatible targets via size-balanced LPT packing into `1–4` shards, and compiles them with unified Cargo workspace feature unification + per-shard `-C incremental`.
-- **Fail-closed safety by construction:** Automatically isolates `#![no_std]`, `harness = false`, `#[global_allocator]`, `#[ctor]`/`#[dtor]`, `#[serial]`, `std::env::{set_var, remove_var, set_current_dir, current_exe}`, panic hooks, and global logger setters. If a fused shard still hits a hidden third-party process-global singleton at runtime, Layer-2 surgical verification re-verifies affected targets standalone and records them in `target/galv/auto-isolate.json` for future runs.
-- **Content-addressed `dep-info` warm cache (`--no-cache` / `GALV_NO_CACHE=1`):** Tracks `rustc --emit=dep-info` files (including `include_str!`), `# env-dep` compile-time env vars, and `--extern` linked `.rlib` stamps, pinning validated executables per run for `0`-link warm re-runs.
-- **Drop-in `cargo test` CLI parity:** Positional `<TESTNAME>`, `-p`/`--package`, `--workspace`, `--exclude` globs, `-F`/`--features`, `--all-features`, `--no-default-features`, `--release`, `--profile`, `--no-run`, `--locked`, `--offline`, `--frozen`, `--target`, `--nocapture`, `CARGO_TARGET_TMPDIR`, and `target.<triple>.runner`.
-- **Live progress & `--compare` receipts:** Stdlib-only ANSI in-place redraw on TTY `stderr` that degrades cleanly to append-only `[galv]` lines in CI/agents (zero `--json` `stdout` pollution), plus exact 1-for-1 per-test identity parity checks (`ok`/`FAILED`/`ignored`) in `--compare`.
+- **Pass #1 — Adaptive sharded binary fusion (`--fuse-bins`, `--fuse-shards auto|N`):** AST-audits every `tests/*.rs` file (including recursive `#[path = "..."]` modules and Cargo feature resolution), partitions compatible targets via size-balanced LPT packing into `1–4` shards, and compiles them with unified Cargo workspace feature unification + per-shard `-C incremental`. Automatically isolates `#![no_std]`, `harness = false`, `#[global_allocator]`, `#[ctor]`/`#[dtor]`, `#[serial]`, `std::env::{set_var, remove_var, set_current_dir, current_exe}`, panic hooks, and global logger setters; Layer-2 surgical re-verification catches hidden third-party global singletons at runtime and caches them in `target/galv/auto-isolate.json`.
+- **Pass #2 — Two-tier zero-link (`--zero-link` for `build`, `run`, `test`):** Replaces redundant per-target static linking with a cached `libgalv_sysroot` + lock-indexed superset/residual `libgalv_deps` `.dylib`/`.so` layer (`deps_index.json` under `.deps-index.lock`, reusing existing bundles when residual is `0`, coverage `>=75%`, or `>=60% && <=64 MB`), keeping upward-closed hot workspace crates on the fast thin link line and failing closed to standard static linking on unsupported targets.
+- **Pass #3 — Two-gear DAG build/test streaming (`--stream`, `--stream-jobs <N>`):** Streams compiled binaries and fused shards into a bounded stdlib `StreamScheduler` while Cargo is still compiling (`1–2` compile workers → `2–6` exec workers, strict serial under `--test-threads=1`, zero libtest flag injection into `harness = false`), gates integration tests on `CARGO_BIN_EXE_*` via `BinEnvGate`, prioritizes previous failures then LPT via `target/galv/stream-history.json`, and overlaps `cargo test --doc` once Stage 2 releases `.cargo-lock`.
+- **Combinatorial verifier (`galv matrix --mode cold|edit|both --save`):** Benchmarks all `2^N` compatible pass combinations against vanilla `cargo test` with exact 1-for-1 per-test identity parity (`ok`/`FAILED`/`ignored`), saving the fastest verified pass set to `.galv.toml`.
+- **Content-addressed `dep-info` warm cache (`--no-cache` / `GALV_NO_CACHE=1`), CLI parity & receipts:** Tracks `rustc --emit=dep-info` files, `# env-dep` vars, and `--extern` `.rlib` stamps; preserves drop-in `cargo test` flags/env; renders live TTY `stderr` progress that degrades cleanly to append-only `[galv]` lines in CI/agents with zero `--json` `stdout` pollution.
+
+### Core Architecture Laws
+
+- **Bundle downward-closure (`--zero-link`):** Every shared `.dylib`/`.so` bundle may depend only on itself, its linked `effective_sysroot_path` (upgraded via subset check when a `deps` bundle needs `libproc_macro`), or OS base libraries — never on an un-force-loaded hot `.rlib` (enforced via upward-closed `hot_crate_names` + sibling `.d` registry checks).
+- **Per-shard fallback under composition (`--fuse-bins` + `--stream`):** When a fused shard fails to compile while sibling shards are already streaming live, fallback recompiles *only* the failed shard's targets standalone so streaming shards never double-execute.
+- **Honest serial baseline & non-invasive footprint:** Baseline and non-`--stream` runs execute test binaries serially in deterministic Cargo order (`package -> is_integration -> target`); `--stream` explicitly owns build/test overlap and bounded concurrency. All state lives strictly under `target/galv/` with zero `Cargo.toml` or `target/debug/` mutation.
 
 ### Measured `2^3 = 8`-Cell Combinatorial Matrix Scorecard (`galv matrix --mode both`, Apple M5, Honest Serial Baseline)
 
@@ -74,13 +80,13 @@ Every repository verifies **100.00% exact 1-for-1 per-test identity parity** (`o
 
 ## Workspace Architecture (5-Crate Lego Pipeline)
 
-Every pass plugs into one shared, pass-agnostic execution lifecycle in `galv-engine` so adding Passes `#2`–`#7` and `galv matrix` (`#9`) requires zero duplication of Cargo, linker, timing, or parity plumbing:
+Every pass plugs into one shared, pass-agnostic execution lifecycle in `galv-engine` so adding Passes `#4`–`#7` and `galv optimize` (`#11`) requires zero duplication of Cargo, linker, timing, or parity plumbing:
 
 ```text
 crates/
 ├ galv-core/    # Pure contracts & telemetry: OptimizationPass, PassId, WorkspaceGraph, RunMetrics, GalvConfig
-├ galv-engine/  # Shared pipeline runner, Cargo/doctest harness, linker timing shim, dep-info cache, --compare bench
-├ galv-passes/  # PassRegistry + independent pass plugins (fuse_bins.rs + fuse_bins/{...})
+├ galv-engine/  # Pipeline runner, Cargo/doctest harness, zero_link_driver, stream_scheduler, matrix_runner, dep-info cache
+├ galv-passes/  # PassRegistry + independent pass plugins (fuse_bins.rs + fuse_bins/, zero_link.rs, stream.rs)
 ├ galv-ui/      # Pure ANSI / NO_COLOR terminal views & live stderr progress region
 └ galv-cli/     # Thin `galv` binary (published as crate `galv`) + E2E integration suite
 xtask/          # Dev-only (`publish = false`) pinned OSS corpus benchmark harness (`just bench`)
