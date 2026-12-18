@@ -1,97 +1,93 @@
 # Galvanize (`galv`)
 
-> **Day-0 architecture baseline** — repository and issue roadmap are live; implementation starts once the empirical baseline profiler is verified against real Rust workspaces.
+> **`v0.1.0` live (`--fuse-bins`)** — Pass #1 (`--fuse-bins`) ships today with adaptive sharded fusion, a content-addressed `dep-info` warm cache, drop-in `cargo test` flags, live terminal progress, and `--compare` side-by-side parity receipts. Passes `#3`–`#8` (`--zero-link`, `--stream`, `--memoize`, `--mmu-rollback`, `--hot-patch`, `--warp-time`), `galv matrix` (`#9`), `galv init` (`#10`), and `galv optimize` (`#11`) are tracked on GitHub Issues.
 
-A modular, Cargo-native build, run, and test accelerator for Rust. **Galvanize** (CLI & crate name: **`galv`**, `cargo galv`) eliminates Rust's static-AOT edit/test tax across `cargo build`, `cargo run`, and `cargo test` through independent, composable optimization passes — and ships **`galv optimize`** to profile a workspace and automatically select the fastest, semantically safe combination for that repo.
+A modular, Cargo-native build, run, and test accelerator for Rust. **Galvanize** (`galv`) eliminates Rust's static-AOT edit/test tax on **100% stable Rust** with zero `Cargo.toml` edits and zero modifications to `--release` builds.
+
+## Install & Quick Start
+
+```sh
+cargo install galv
+
+# Run tests with adaptive integration-test binary fusion
+galv test --fuse-bins
+
+# Benchmark vanilla `cargo test` vs. `galv --fuse-bins` side-by-side with exact per-test parity
+galv test --fuse-bins --compare
+
+# Machine-readable receipt (stdout is pure JSON; live progress streams on stderr)
+galv test --fuse-bins --compare --json
+```
+
+All generated artifacts, shims, incremental caches, and comparison target dirs live strictly under `target/galv/` (wiped automatically by `cargo clean`).
 
 ## Why Galvanize Exists
 
-Rust's **static ahead-of-time (AOT)** compilation model produces ideal production binaries, but imposes four heavy taxes on local dev loops and CI:
+Rust's static ahead-of-time (AOT) compilation model produces ideal production binaries, but imposes four heavy taxes on local dev loops and CI:
 
-1. **Redundant static linking:** Editing a few lines emits a `~200 KB` object file, yet Cargo re-reads hundreds of megabytes of unchanged dependency `.rlib`s and writes fresh `50–300 MB` standalone executables to disk — once per file under `tests/*.rs` (`rust-lang/cargo#13450`).
-2. **Compile-to-test idle barriers:** Both `cargo test` and `cargo-nextest` wait for the entire build/link DAG to finish before executing the first test (`rust-lang/cargo#12327`), leaving CPU cores idle during tail linking.
-3. **Zero test-result memoization:** Unlike Go (`go test` caches unchanged packages by default), Cargo re-runs every test in a crate on every edit because it cannot prove purity from source code alone.
-4. **Isolation vs. speed trade-off:** Process-per-test runners (`cargo-nextest`) pay full OS spawn + fixture-rebuild overhead per test, while microVM snapshotters (`forkd` / Firecracker) require `/dev/kvm` (unavailable on standard GitHub Actions `ubuntu-latest` runners), and `fork()`-based preloaders corrupt threads, sockets, and C-extension locks.
+1. **Redundant static linking:** Cargo compiles every file under `tests/*.rs` into a separate standalone executable (`rust-lang/cargo#13450`), re-linking hundreds of megabytes of unchanged dependency `.rlib`s on every build.
+2. **Compile-to-test idle barriers:** Both `cargo test` and `cargo-nextest` wait for the entire build/link DAG to finish before running the first test (`rust-lang/cargo#12327`).
+3. **Zero test-result memoization:** Cargo re-runs every test on every edit because it cannot prove purity from source code alone.
+4. **Isolation vs. speed trade-off:** Process-per-test runners pay full OS spawn overhead per test, while microVM snapshotters require `/dev/kvm` (unavailable on standard GitHub Actions `ubuntu-latest` runners).
 
-Existing Rust tools each address a single slice (`cargo-nextest` parallelises process execution; `mold`/`wild`/`lld` speed up static linking; `sccache` caches whole-crate artifacts). Galvanize attacks the full lifecycle as one composable pipeline on **100% stable Rust**.
+Galvanize attacks this lifecycle as one composable pipeline of independent passes so every repo can run only the passes that measurably speed it up with exact 1-for-1 per-test parity.
 
-## How It Works End-to-End
+## What Ships in `v0.1.0` (`--fuse-bins`)
 
-Galvanize supports two interchangeable usage modes backed by the same modular pass engine:
+- **Adaptive sharded integration-test fusion (`--fuse-bins`, `--fuse-shards auto|N`):** AST-audits every `tests/*.rs` file (including recursive `#[path = "..."]` modules and Cargo feature resolution), partitions compatible targets via size-balanced LPT packing into `1–4` shards, and compiles them with unified Cargo workspace feature unification + per-shard `-C incremental`.
+- **Fail-closed safety by construction:** Automatically isolates `#![no_std]`, `harness = false`, `#[global_allocator]`, `#[ctor]`/`#[dtor]`, `#[serial]`, `std::env::{set_var, remove_var, set_current_dir, current_exe}`, panic hooks, and global logger setters. If a fused shard still hits a hidden third-party process-global singleton at runtime, Layer-2 surgical verification re-verifies affected targets standalone and records them in `target/galv/auto-isolate.json` for future runs.
+- **Content-addressed `dep-info` warm cache (`--no-cache` / `GALV_NO_CACHE=1`):** Tracks `rustc --emit=dep-info` files (including `include_str!`), `# env-dep` compile-time env vars, and `--extern` linked `.rlib` stamps, pinning validated executables per run for `0`-link warm re-runs.
+- **Drop-in `cargo test` CLI parity:** Positional `<TESTNAME>`, `-p`/`--package`, `--workspace`, `--exclude` globs, `-F`/`--features`, `--all-features`, `--no-default-features`, `--release`, `--profile`, `--no-run`, `--locked`, `--offline`, `--frozen`, `--target`, `--nocapture`, `CARGO_TARGET_TMPDIR`, and `target.<triple>.runner`.
+- **Live progress & `--compare` receipts:** Stdlib-only ANSI in-place redraw on TTY `stderr` that degrades cleanly to append-only `[galv]` lines in CI/agents (zero `--json` `stdout` pollution), plus exact 1-for-1 per-test identity parity checks (`ok`/`FAILED`/`ignored`) in `--compare`.
 
-### 1. Drop-In `cargo` Mode (Zero Workflow Change)
+### Measured `v0.1.0` OSS Benchmark Scorecard (`just bench`, Apple M5, cold compare)
 
-Running `galv init` wires Cargo's three native interception seams in `.cargo/config.toml` (leaving `Cargo.toml`, source files, and `--release` builds completely untouched):
+| Repo | Crates | Bins | Wall (Vanilla → `galv`) | Link | Run | Disk | Exact Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **galvanize** | `1/1` | `12 → 4` | `14.2s → 5.87s` (**`2.42×`**) | **`2.12×`** | **`2.61×`** | **`-47%`** | `✓ 12/12` |
+| **tokio** | `5/6` | `253 → 44` | `136.1s → 59.2s` (**`2.30×`**) | **`5.79×`** | **`2.69×`** | **`-74%`** | `✓ 3155/3155` |
+| **clap** *(control)* | `1/2` | `67 → 10` | `9.44s → 9.44s` (`1.00×`) | **`6.46×`** | **`1.66×`** | **`-71%`** | `✓ 1214/1214` |
+| **burn** *(singleton-heavy)* | `6/13` | `58 → 31` | `34.7s → 53.6s` (`0.65×`)* | **`1.60×`** | `0.48×`* | **`-26%`** | `✓ 1500/1500` |
+| **reqwest** | `1/1` | `13 → 13` | `30.7s → 17.4s` (**`1.76×`**) | `0.86×` | **`2.15×`** | `+8%` | `164/164`† |
 
-```toml
-[build]
-rustc-wrapper = "galv-rustc"      # observes emitted .o artifacts + computes function IR hashes
+*\*`burn-optim`/`burn-tensor` mutate a hidden library `OnceLock` singleton (`device.configure(F16)`), triggering Layer-2 standalone re-verification on cold run #1 (auto-isolated on run #2+ in daily runs). `--zero-link` (`#3`) + `galv matrix` (`#9`) directly address singleton-heavy repos where standalone processes win.*
+*†`reqwest`'s live-internet `badssl` test flaked in vanilla baseline; all `164/164` deterministic tests matched identically.*
 
-[target.<triple>]
-linker = "galv-link"              # dev/test: emits lightweight stub or consolidated artifact; release: pass-through
-runner = "galv-run"               # runs stubs inside the in-memory loader, proof filter, and MMU rollback sandbox
-```
+## Architecture: Seven Modular Passes (Roadmap)
 
-Existing `cargo test`, `cargo run`, `cargo build`, IDE test buttons, and CI pipelines (`run: cargo test`) accelerate automatically and print a compact timing receipt showing baseline vs. accelerated wall time and per-pass savings.
+| # | Pass Flag | Status | Targets | Core Mechanism |
+| :---: | :--- | :---: | :--- | :--- |
+| 1 | `--fuse-bins` | **Live (`v0.1.0`)** | `test` | Consolidates compatible `tests/*.rs` into adaptive size-balanced shadow shards under `target/galv/` |
+| 2 | `--zero-link` | Next (`#3`) | `build`, `run`, `test` | Splits static links into cached `.rlib` dep bundles (`dylib`/`.so`) + fast hot crate links |
+| 3 | `--stream` | Planned (`#4`) | `test` | Streams crate test execution onto idle cores while tail crates finish compiling |
+| 4 | `--memoize` | Planned (`#5`) | `test` | Fail-closed function IR-hash + coverage + syscall proof cache in `target/galv/proof.db` |
+| 5 | `--mmu-rollback` | Planned (`#6`) | `test` | Hardware dirty-page undo log (`userfaultfd`/`mprotect`) for in-process test isolation |
+| 6 | `--hot-patch` | Planned (`#7`) | `run` | Live function machine-code swap for sub-second `cargo run` reloads |
+| 7 | `--warp-time` | Planned (`#8`) | `test` | Opt-in virtual-clock fast-forward when all threads are timer-quiescent |
 
-### 2. Orchestrator Mode (`galv`)
+## Workspace Architecture (5-Crate Lego Pipeline)
 
-Direct invocation adds cross-crate DAG streaming (`--stream`), explicit pass selection, presets, and workspace profiling:
-
-- **Auto-planner:** `galv optimize` builds a workspace AST/dependency map, runs one instrumented baseline, audits test purity/side-effect signals, and writes a safe, repo-specific `galv.toml`.
-- **Presets:** `--basic` (zero-risk build/link passes), `--standard` (adds sound proof filtering and hardware rollback — 100% identical test semantics), `--full` (adds opt-in aggressive passes such as `--warp-time`).
-- **Composable flags:** Every pass is independently toggleable (e.g. `galv test --fuse-bins --memoize`, `galv run --zero-link --hot-patch`).
-
-## Architecture: Seven Modular Passes
+Every pass plugs into one shared, pass-agnostic execution lifecycle in `galv-engine` so adding Passes `#2`–`#7` and `galv matrix` (`#9`) requires zero duplication of Cargo, linker, timing, or parity plumbing:
 
 ```text
-Edit code
-  │
-  ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ BUILD & LOAD PASSES (cargo build · cargo run · cargo test)           │
-│  [1] --fuse-bins   Auto-consolidate compatible tests/*.rs into 1 bin │
-│  [2] --zero-link   Pre-map unchanged .rlib deps; relocate .o in RAM  │
-│  [3] --stream      Overlap crate test execution with tail compiles   │
-│  [6] --hot-patch   Live function machine-code swap for `cargo run`   │
-└──────────────┬───────────────────────────────────────────────────────┘
-               │
-       [cargo test]
-               ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│ TEST SELECTION & EXECUTION PASSES (cargo test)                       │
-│  [4] --memoize       Function IR-hash + coverage + syscall proof     │
-│  [5] --mmu-rollback  4 KB dirty-page undo log (userfaultfd/mprotect) │
-│  [7] --warp-time     Opt-in virtual-clock fast-forward (vDSO/preload)│
-└──────────────────────────────────────────────────────────────────────┘
+crates/
+├ galv-core/    # Pure contracts & telemetry: OptimizationPass, PassId, WorkspaceGraph, RunMetrics, GalvConfig
+├ galv-engine/  # Shared pipeline runner, Cargo/doctest harness, linker timing shim, dep-info cache, --compare bench
+├ galv-passes/  # PassRegistry + independent pass plugins (fuse_bins.rs + fuse_bins/{...})
+├ galv-ui/      # Pure ANSI / NO_COLOR terminal views & live stderr progress region
+└ galv-cli/     # Thin `galv` binary (published as crate `galv`) + E2E integration suite
+xtask/          # Dev-only (`publish = false`) pinned OSS corpus benchmark harness (`just bench`)
 ```
 
-### Pass Matrix & Composition Rules
+### Build, Test & Verify
 
-| # | Pass Flag | Targets | Core Mechanism | Safety / Resource Guardrail |
-| :--- | :--- | :--- | :--- | :--- |
-| 1 | `--fuse-bins` | `test` | Synthesises a shadow unified integration-test crate in `target/galv/` | Auto-excludes incompatible files (`#![no_std]`, custom `harness = false`, crate-level allocator collisions) |
-| 2 | `--zero-link` | `build`, `run`, `test` | Resident in-memory ELF/Mach-O loader relocating only changed `.o` files atop pre-mapped deps | Dev/test profiles only (`--release` passes straight through); ephemeral daemon with hard RAM cap and idle auto-exit |
-| 3 | `--stream` | `test` | Streams crate test execution onto idle cores as soon as each crate's object/binary finishes | Critical-path scheduling (previously failed and slowest tests first) |
-| 4 | `--memoize` | `test` | Maps per-test executed functions (coverage) + external I/O (`seccomp`/runtime trace) against function IR hashes in `target/galv/proof.db` | **Fail-closed:** any test touching network, clock, RNG, FFI, or unprovable dynamic state always runs |
-| 5 | `--mmu-rollback` | `test` | Write-protects writable pages (`userfaultfd` on Linux; `mprotect`/Mach exceptions on macOS) and replays 4 KB dirty-page undo logs (`~20 µs`) + `overlayfs`/APFS `clonefile` | Auto-quarantines tests spawning lingering background threads or live sockets to isolated OS processes |
-| 6 | `--hot-patch` | `run` | Overwrites changed function machine code in RAM via PLT/trampoline slots for `<50 ms` reloads | Scoped to `cargo run` (mutually exclusive with `--mmu-rollback` test resets); falls back to restart on struct-layout changes |
-| 7 | `--warp-time` | `test` | Intercepts `clock_gettime`/`nanosleep`/`epoll_wait` (`LD_PRELOAD` + `vDSO`) and advances virtual time when all threads are timer-quiescent | Strictly opt-in (Linux primary); `galv optimize` never auto-enables on tests communicating with external network/DB processes |
+```sh
+just lint      # cargo fmt --check + cargo clippy --workspace --all-targets -- -D warnings
+just test      # cargo test --workspace (unit + synthetic E2E fixtures)
+just dogfood   # builds galv and runs `galv test --fuse-bins --compare` on Galvanize itself
+just bench     # runs the pinned OSS benchmark corpus in bench/corpus.toml
+```
 
-### Platform Boundary
+## License
 
-Linux (`x86_64`/`aarch64` ELF, `userfaultfd`, `seccomp`, `overlayfs`, `vDSO`) is the primary target for full-stack CI parity (including standard GitHub Actions `ubuntu-latest` runners without `/dev/kvm`). macOS (`Mach-O`, `mprotect`/Mach exception ports, APFS `clonefile`) shares the same `OptimizationPass` pipeline behind a `PlatformBackend` trait.
-
-## Early Rejected Approaches
-
-- **Persistent in-process `rustc` daemon (`--warm-rustc`) and internal `rustc` monomorphization hooks:** Rejected for the core roadmap because `rustc_driver` exposes no stable Rust API (`#![feature(rustc_private)]` breaks across releases) and holding workspace metadata resident risks multi-gigabyte idle RAM weight. All seven core passes target **stable Rust + Cargo**.
-- **KVM / Firecracker microVM snapshotting as the baseline isolation layer:** Rejected because standard GitHub Actions `ubuntu-latest` runners do not expose `/dev/kvm`; hardware MMU dirty-page rollback (`--mmu-rollback`) achieves sound in-process isolation without hypervisor privileges.
-- **`fork()`-based worker preloading (Rails `Spring` / `pytest-fast` pattern):** Rejected as a general test isolation primitive because `fork()` corrupts multi-threaded runtimes (`tokio`), open sockets, and C-extension mutexes.
-- **Heuristic / ML-based test skipping:** Rejected because a single silent false green destroys developer trust; `--memoize` operates strictly fail-closed on verified IR hashes and recorded syscall manifests.
-
-## Roadmap
-
-Tracked via GitHub Issues on [`Capataina/Galvanize`](https://github.com/Capataina/Galvanize/issues):
-
-- **Core Foundation:** `galv` CLI, `OptimizationPass` trait, Cargo hook shims, `galv optimize` profiler & visual terminal output.
-- **Seven Independent Pass Modules:** One standalone issue per pass (`--fuse-bins`, `--zero-link`, `--stream`, `--memoize`, `--mmu-rollback`, `--hot-patch`, `--warp-time`), designed to be built, benchmarked, and toggled independently.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
