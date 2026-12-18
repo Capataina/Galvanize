@@ -3,7 +3,7 @@ use galv_core::pass_contract::{
 };
 use galv_engine::EnginePass;
 
-use crate::{fuse_bins::FuseBinsPass, zero_link::ZeroLinkPass};
+use crate::{fuse_bins::FuseBinsPass, stream::StreamPass, zero_link::ZeroLinkPass};
 
 /// Central registry of all compiled-in optimization passes.
 ///
@@ -18,6 +18,7 @@ impl PassRegistry {
         let mut reg = Self { passes: Vec::new() };
         reg.register(Box::new(FuseBinsPass::default()));
         reg.register(Box::new(ZeroLinkPass));
+        reg.register(Box::new(StreamPass));
         reg
     }
 
@@ -73,18 +74,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_registry_exposes_fuse_bins_and_zero_link() {
+    fn default_registry_exposes_fuse_bins_zero_link_and_stream() {
         let reg = PassRegistry::with_defaults();
         assert!(reg.get(PassId::FuseBins).is_some());
         assert!(reg.get(PassId::ZeroLink).is_some());
+        assert!(reg.get(PassId::Stream).is_some());
         assert_eq!(
-            reg.validate(&[PassId::FuseBins, PassId::ZeroLink], PassTarget::Test),
+            reg.validate(
+                &[PassId::FuseBins, PassId::ZeroLink, PassId::Stream],
+                PassTarget::Test
+            ),
             Ok(())
         );
         assert_eq!(reg.validate(&[PassId::ZeroLink], PassTarget::Build), Ok(()));
         assert_eq!(reg.validate(&[PassId::ZeroLink], PassTarget::Run), Ok(()));
         assert!(matches!(
             reg.validate(&[PassId::FuseBins], PassTarget::Build),
+            Err(PassValidationError::UnsupportedTarget { .. })
+        ));
+        assert!(matches!(
+            reg.validate(&[PassId::Stream], PassTarget::Build),
             Err(PassValidationError::UnsupportedTarget { .. })
         ));
     }

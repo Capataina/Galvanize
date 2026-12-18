@@ -247,6 +247,7 @@ pub fn run_matrix_with_progress(
         edit_speedup: baseline_edit_ms.map(|_| 1.0),
         error: None,
         zero_link: None,
+        stream: None,
     });
 
     // 2. Evaluate every compatible non-empty pass combination cleanly in isolation.
@@ -378,6 +379,7 @@ pub fn run_matrix_with_progress(
                     edit_speedup,
                     error,
                     zero_link: outcome.report.zero_link,
+                    stream: outcome.report.stream,
                 });
             }
             Err(err) => {
@@ -396,6 +398,7 @@ pub fn run_matrix_with_progress(
                     edit_speedup: None,
                     error: Some(err.to_string()),
                     zero_link: None,
+                    stream: None,
                 });
             }
         }
@@ -489,6 +492,7 @@ mod tests {
             edit_speedup: Some(1.0),
             error: None,
             zero_link: None,
+            stream: None,
         };
         let faster_but_broken = MatrixCell {
             label: "--fuse-bins".into(),

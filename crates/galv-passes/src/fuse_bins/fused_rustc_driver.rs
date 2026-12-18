@@ -123,6 +123,7 @@ pub fn build_fused_shard_binaries(
             result_bins.push(CompiledBinary {
                 package_name: pkg.name.clone(),
                 target_name: meta.target_name,
+                target_kind: "test".to_string(),
                 executable: run_bin_path,
                 manifest_dir: pkg.manifest_dir().to_path_buf(),
                 extra_env: meta.runtime_env,
@@ -216,6 +217,7 @@ pub fn build_fused_shard_binaries(
             result_bins.push(CompiledBinary {
                 package_name: pkg.name.clone(),
                 target_name,
+                target_kind: "test".to_string(),
                 executable: run_bin_path,
                 manifest_dir: pkg.manifest_dir().to_path_buf(),
                 extra_env: runtime_env,

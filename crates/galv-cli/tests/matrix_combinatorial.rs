@@ -7,7 +7,7 @@ use galv_core::{
 };
 
 #[test]
-fn galv_matrix_tests_all_four_combinations_verifies_parity_and_saves_winner() {
+fn galv_matrix_tests_all_eight_combinations_verifies_parity_and_saves_winner() {
     let fixture = common::create_fixture(
         "matrix_demo",
         "",
@@ -41,8 +41,8 @@ fn galv_matrix_tests_all_four_combinations_verifies_parity_and_saves_winner() {
     let report: MatrixReport =
         serde_json::from_slice(&out.stdout).expect("valid MatrixReport JSON");
     assert_eq!(report.total_tests, 4);
-    // 4 cells: baseline, --fuse-bins, --zero-link, --fuse-bins --zero-link.
-    assert_eq!(report.cells.len(), 4, "expected 4 matrix cells");
+    // 8 cells: baseline + all 2^3 - 1 non-empty subsets of {fuse-bins, zero-link, stream}.
+    assert_eq!(report.cells.len(), 8, "expected 8 matrix cells");
     assert_eq!(report.cells[0].status, MatrixCellStatus::Reference);
     assert!(report.cells[0].passes.is_empty());
     assert!(report.cells[0].edit_wall_ms.is_some());
@@ -74,7 +74,31 @@ fn galv_matrix_tests_all_four_combinations_verifies_parity_and_saves_winner() {
         report
             .cells
             .iter()
+            .any(|c| c.passes == vec![PassId::Stream])
+    );
+    assert!(
+        report
+            .cells
+            .iter()
             .any(|c| c.passes == vec![PassId::FuseBins, PassId::ZeroLink])
+    );
+    assert!(
+        report
+            .cells
+            .iter()
+            .any(|c| c.passes == vec![PassId::FuseBins, PassId::Stream])
+    );
+    assert!(
+        report
+            .cells
+            .iter()
+            .any(|c| c.passes == vec![PassId::ZeroLink, PassId::Stream])
+    );
+    assert!(
+        report
+            .cells
+            .iter()
+            .any(|c| c.passes == vec![PassId::FuseBins, PassId::ZeroLink, PassId::Stream])
     );
 
     // `--save` wrote `galv.toml` with the exact selected winner passes.

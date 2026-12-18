@@ -4,6 +4,7 @@ pub mod compare_bench;
 pub mod linker_timer;
 pub mod matrix_runner;
 pub mod pipeline_runner;
+pub mod stream_scheduler;
 pub mod zero_link_driver;
 
 use std::path::PathBuf;
@@ -98,6 +99,8 @@ pub struct EngineOptions {
     pub no_cache: bool,
     /// Optional soft LRU cache budget in MB for `--zero-link` dep bundles (`target/galv/dep-bundles/`).
     pub zero_link_max_cache_mb: Option<u64>,
+    /// Optional cap on concurrent test-binary workers for `--stream` (`--stream-jobs <N>`).
+    pub stream_jobs: Option<usize>,
 }
 
 /// Environment payload injected into `galv-link-shim` when `--zero-link` is active.
