@@ -14,6 +14,8 @@ pub struct GalvConfig {
     pub fuse_bins: FuseBinsConfig,
     #[serde(default)]
     pub zero_link: ZeroLinkConfig,
+    #[serde(default)]
+    pub stream: StreamConfig,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -50,6 +52,30 @@ impl Default for ZeroLinkConfig {
         Self {
             max_cache_mb: default_max_cache_mb(),
             exclude_crates: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamConfig {
+    /// Optional cap on concurrent test-binary workers during post-compile execution.
+    /// `None` uses the adaptive core budget `(cores / 2).clamp(2, 6)`.
+    #[serde(default)]
+    pub max_jobs: Option<usize>,
+    /// Whether to read/write `target/galv/stream-history.json` for fail-fast + LPT scheduling.
+    #[serde(default = "default_true")]
+    pub history: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            max_jobs: None,
+            history: true,
         }
     }
 }
@@ -91,13 +117,22 @@ mod tests {
     fn parses_galv_toml_config() {
         let raw = r#"
 [passes]
-enabled = ["fuse-bins"]
+enabled = ["fuse-bins", "stream"]
 
 [fuse_bins]
 exclude = ["slow_custom"]
+
+[stream]
+max_jobs = 4
+history = false
 "#;
         let cfg: GalvConfig = toml::from_str(raw).expect("valid config");
-        assert_eq!(cfg.passes.enabled, Some(vec![PassId::FuseBins]));
+        assert_eq!(
+            cfg.passes.enabled,
+            Some(vec![PassId::FuseBins, PassId::Stream])
+        );
         assert_eq!(cfg.fuse_bins.exclude, vec!["slow_custom"]);
+        assert_eq!(cfg.stream.max_jobs, Some(4));
+        assert!(!cfg.stream.history);
     }
 }

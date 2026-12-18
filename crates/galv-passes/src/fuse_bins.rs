@@ -282,6 +282,7 @@ impl EnginePass for FuseBinsPass {
         let shims = &ctx.shims;
         let target_dir_override = ctx.target_dir_override.as_deref();
         let zero_link_env = ctx.zero_link_env.as_ref();
+        let stream_submitter = ctx.stream_submitter.clone();
         let claimed_map = &ctx.claimed_integration_tests;
         let carrier_targets = &ctx.carrier_targets;
         let captured_carriers = &ctx.captured_carriers;
@@ -367,6 +368,7 @@ impl EnginePass for FuseBinsPass {
                     let planned_shards = shard_counts[idx];
                     let eff_galv = effective_galv_dir.as_path();
                     let cache_root = cache_dir.as_path();
+                    let pkg_submitter = stream_submitter.clone();
                     scope.spawn(move || {
                         let Some(carrier) = carrier else {
                             return Ok(PackageBuildOutput {
@@ -458,6 +460,7 @@ impl EnginePass for FuseBinsPass {
                         };
 
                         let mut shards = partition_targets_balanced(&plan.fusable, planned_shards);
+                        let original_shards = shards.clone();
                         let total_shards = shards.len();
                         if !opts.no_cache {
                             prune_extra_shards(cache_root, &pkg_slug, total_shards);
@@ -475,6 +478,7 @@ impl EnginePass for FuseBinsPass {
                                 .iter_mut()
                                 .enumerate()
                                 .map(|(shard_idx, shard_targets)| {
+                                    let shard_submitter = pkg_submitter.clone();
                                     shard_scope.spawn(move || {
                                         let mut shard_notes = Vec::new();
                                         let res = build_fused_shard_binaries(
@@ -496,6 +500,11 @@ impl EnginePass for FuseBinsPass {
                                             zero_link_env,
                                             &mut shard_notes,
                                         )?;
+                                        if let Some(sub) = &shard_submitter {
+                                            for bin in &res.binaries {
+                                                sub.push(bin.clone());
+                                            }
+                                        }
                                         Ok((res, shard_notes))
                                     })
                                 })
@@ -517,10 +526,10 @@ impl EnginePass for FuseBinsPass {
                         let mut local_notes = Vec::new();
                         let mut cache_hits = 0usize;
                         let mut built_shards = 0usize;
-                        let mut any_failed = false;
+                        let mut failed_targets: Vec<TargetInfo> = Vec::new();
                         let mut first_err = None;
 
-                        for outcome in shard_outcomes {
+                        for (shard_idx, outcome) in shard_outcomes.into_iter().enumerate() {
                             match outcome {
                                 Ok((res, notes)) => {
                                     if res.cache_hit {
@@ -538,7 +547,9 @@ impl EnginePass for FuseBinsPass {
                                     local_notes.extend(notes);
                                 }
                                 Err(err) => {
-                                    any_failed = true;
+                                    if let Some(orig) = original_shards.get(shard_idx) {
+                                        failed_targets.extend(orig.iter().cloned());
+                                    }
                                     if first_err.is_none() {
                                         first_err = Some(err);
                                     }
@@ -546,45 +557,47 @@ impl EnginePass for FuseBinsPass {
                             }
                         }
 
-                        if any_failed {
-                            // Fail-closed fallback: restore original fusable set so zero
-                            // targets are ever dropped even if one shard failed.
-                            plan.fusable = original_fusable;
-                            plan.isolated = original_isolated;
+                        if !failed_targets.is_empty() {
+                            // Fail-closed per-shard fallback: preserve any sibling shards that
+                            // already compiled (and may already be executing under `--stream`)
+                            // and compile ONLY the failed shard's targets standalone so no target
+                            // is ever dropped or double-executed.
                             let err = first_err.unwrap_or_else(|| EngineError::RustcFailed {
                                 status: 1,
                                 stderr: "shard compilation failed".to_string(),
                             });
                             local_notes.push(format!(
-                                "{pkg_name}: fell back to standalone integration tests ({err})"
+                                "{pkg_name}: fell back to standalone for {} target(s) after shard compile error ({err})",
+                                failed_targets.len()
                             ));
                             let fallback_bins = compile_standalone_tests(
                                 opts,
                                 all_selected_slice,
                                 &plan.package,
-                                &plan.fusable,
+                                &failed_targets,
                                 host_triple,
                                 shims,
                                 linker_log,
                                 target_dir_override,
                                 zero_link_env,
                             )?;
-                            for target in plan.fusable.drain(..) {
+                            if let Some(sub) = &pkg_submitter {
+                                for bin in &fallback_bins {
+                                    sub.push(bin.clone());
+                                }
+                            }
+                            binaries.extend(fallback_bins);
+                            for target in failed_targets {
+                                plan.fusable.retain(|t| t.name != target.name);
                                 plan.isolated.push(IsolatedTestTarget {
                                     target,
                                     reason: "fusion compile fallback".to_string(),
                                 });
                             }
-                            return Ok(PackageBuildOutput {
-                                binaries: fallback_bins,
-                                notes: local_notes,
-                                plan_changed: true,
-                                cache_hits: 0,
-                                final_shards: 0,
-                            });
                         }
 
-                        let plan_changed = plan.fusable.len() != original_fusable.len();
+                        let plan_changed = plan.fusable.len() != original_fusable.len()
+                            || plan.isolated.len() != original_isolated.len();
                         Ok(PackageBuildOutput {
                             binaries,
                             notes: local_notes,

@@ -163,6 +163,32 @@ impl PhaseTimings {
             binaries_linked,
         }
     }
+
+    /// Computes non-inflated phase timings when build and test execution overlap (`--stream`).
+    ///
+    /// `run_ms` represents the post-build execution tail not hidden behind compilation so
+    /// `compile_ms + link_ms + run_ms == wall_ms` holds strictly, while `StreamSummary` surfaces
+    /// total active execution and overlap saved.
+    pub fn from_overlapping_phases(
+        build_wall_ms: u64,
+        link_ms: u64,
+        wall_ms: u64,
+        bytes_written: u64,
+        binaries_linked: usize,
+    ) -> Self {
+        let effective_wall = wall_ms.max(build_wall_ms);
+        let clamped_link = link_ms.min(build_wall_ms);
+        let compile_ms = build_wall_ms.saturating_sub(clamped_link);
+        let tail_run_ms = effective_wall.saturating_sub(build_wall_ms);
+        Self {
+            compile_ms,
+            link_ms: clamped_link,
+            run_ms: tail_run_ms,
+            wall_ms: effective_wall,
+            bytes_written,
+            binaries_linked,
+        }
+    }
 }
 
 /// One linker invocation recorded by `galv`'s self-dispatched linker timer.
@@ -384,6 +410,26 @@ impl ZeroLinkSummary {
     }
 }
 
+/// Aggregated `--stream` telemetry attached to a `RunReport` for terminal & JSON receipts.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSummary {
+    pub binaries_streamed: usize,
+    pub overlapped_binaries: usize,
+    /// Wall milliseconds where build and test execution ran concurrently.
+    pub overlap_ms: u64,
+    /// Total active test-execution wall span (merged intervals across workers).
+    pub exec_active_ms: u64,
+    /// Milliseconds from pipeline start until the first test binary began executing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_test_start_ms: Option<u64>,
+    /// Milliseconds from pipeline start until the first failing binary reported (fail-fast receipt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_failure_ms: Option<u64>,
+    pub peak_workers: usize,
+    pub doctests_overlapped: bool,
+    pub history_prioritized: usize,
+}
+
 /// Result of a single `galv test` (or baseline `cargo test`) invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunReport {
@@ -399,6 +445,8 @@ pub struct RunReport {
     pub notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_link: Option<ZeroLinkSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamSummary>,
 }
 
 /// Side-by-side comparison of vanilla `cargo test` vs. accelerated `galv test`.
@@ -474,6 +522,8 @@ pub struct MatrixCell {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_link: Option<ZeroLinkSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamSummary>,
 }
 
 /// Complete combinatorial pass-matrix evaluation (`baseline` + all compatible `2^N - 1` subsets).
@@ -537,6 +587,7 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             exit_code: 0,
             notes: vec![],
             zero_link: None,
+            stream: None,
         };
         let acc = RunReport {
             timings: PhaseTimings::from_phases(6_500, 1_500, 3_000, 9_500, 100_000, 1),
@@ -561,6 +612,12 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert!((cmp.wall_speedup() - (23_000.0 / 9_500.0)).abs() < 1e-6);
         assert!((cmp.link_speedup().unwrap() - 10.0).abs() < 1e-6);
         assert!((cmp.bytes_delta_pct().unwrap() - (-90.0)).abs() < 1e-6);
+
+        let ov = PhaseTimings::from_overlapping_phases(12_000, 4_000, 16_000, 500, 10);
+        assert_eq!(ov.compile_ms, 8_000);
+        assert_eq!(ov.link_ms, 4_000);
+        assert_eq!(ov.run_ms, 4_000);
+        assert_eq!(ov.compile_ms + ov.link_ms + ov.run_ms, ov.wall_ms);
     }
 
     #[test]

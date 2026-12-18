@@ -25,6 +25,9 @@ use crate::{
 pub struct CompiledBinary {
     pub package_name: String,
     pub target_name: String,
+    /// Primary Cargo target kind (`"lib"`, `"bin"`, `"test"`, `"example"`, ...), used to
+    /// disambiguate same-named lib/bin targets in identity maps and scheduler history.
+    pub target_kind: String,
     pub executable: PathBuf,
     pub manifest_dir: PathBuf,
     pub extra_env: BTreeMap<String, String>,
@@ -164,6 +167,101 @@ pub fn compile_standalone_tests(
     Ok(bins)
 }
 
+/// One parsed Cargo `--message-format=json` `compiler-artifact` event.
+#[derive(Debug, Clone)]
+pub enum ParsedArtifactLine {
+    BinExe {
+        pkg_id: String,
+        bin_name: String,
+        executable: String,
+    },
+    TestBinary {
+        pkg_id: String,
+        binary: CompiledBinary,
+    },
+}
+
+/// Parses one NDJSON line emitted by `cargo test --no-run --message-format=json` into a
+/// `BinExe` (for `CARGO_BIN_EXE_*` env propagation) or a runnable `TestBinary`.
+pub fn parse_single_artifact_line(
+    line: &str,
+    pkg_by_id: &HashMap<&str, &PackageInfo>,
+    non_harness_by_pkg: &HashMap<&str, HashSet<String>>,
+    integration_only: bool,
+) -> Option<ParsedArtifactLine> {
+    let val = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if val.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+        return None;
+    }
+    let executable = val.get("executable").and_then(|v| v.as_str())?;
+    let pkg_id = val.get("package_id").and_then(|v| v.as_str())?;
+    let &pkg = pkg_by_id.get(pkg_id)?;
+    let target_name = val
+        .pointer("/target/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let is_test_profile = val
+        .pointer("/profile/test")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let target_kinds: Vec<&str> = val
+        .pointer("/target/kind")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+
+    if !is_test_profile && target_kinds.contains(&"bin") {
+        return Some(ParsedArtifactLine::BinExe {
+            pkg_id: pkg.id.clone(),
+            bin_name: target_name,
+            executable: executable.to_string(),
+        });
+    }
+
+    if is_test_profile {
+        if integration_only && !target_kinds.contains(&"test") {
+            return None;
+        }
+        let meta_harness = val
+            .pointer("/target/test")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let manifest_non_harness = non_harness_by_pkg
+            .get(pkg.id.as_str())
+            .is_some_and(|set| set.contains(&target_name));
+        let is_harness = meta_harness && !manifest_non_harness;
+        let is_integration_test = target_kinds.contains(&"test");
+        let target_kind = if is_integration_test {
+            "test"
+        } else if target_kinds.contains(&"bin") {
+            "bin"
+        } else if target_kinds.contains(&"example") {
+            "example"
+        } else {
+            "lib"
+        }
+        .to_string();
+        return Some(ParsedArtifactLine::TestBinary {
+            pkg_id: pkg.id.clone(),
+            binary: CompiledBinary {
+                package_name: pkg.name.clone(),
+                target_name,
+                target_kind,
+                executable: PathBuf::from(executable),
+                manifest_dir: pkg.manifest_dir().to_path_buf(),
+                extra_env: BTreeMap::new(),
+                is_harness,
+                is_integration_test,
+                fused_mod_map: HashMap::new(),
+                fused_targets: Vec::new(),
+            },
+        });
+    }
+
+    None
+}
+
 pub fn parse_compiled_binaries(
     cargo_json_stdout: &[u8],
     packages: &[&PackageInfo],
@@ -181,68 +279,21 @@ pub fn parse_compiled_binaries(
 
     let text = String::from_utf8_lossy(cargo_json_stdout);
     for line in text.lines() {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if val.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
-            continue;
-        }
-        let Some(executable) = val.get("executable").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(pkg_id) = val.get("package_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(&pkg) = pkg_by_id.get(pkg_id) else {
-            continue;
-        };
-        let target_name = val
-            .pointer("/target/name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let is_test_profile = val
-            .pointer("/profile/test")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let target_kinds: Vec<&str> = val
-            .pointer("/target/kind")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-
-        if !is_test_profile && target_kinds.contains(&"bin") {
-            bin_exes_by_pkg.entry(pkg.id.clone()).or_default().insert(
-                format!("CARGO_BIN_EXE_{target_name}"),
-                executable.to_string(),
-            );
-            continue;
-        }
-
-        if is_test_profile {
-            if integration_only && !target_kinds.contains(&"test") {
-                continue;
+        match parse_single_artifact_line(line, &pkg_by_id, &non_harness_by_pkg, integration_only) {
+            Some(ParsedArtifactLine::BinExe {
+                pkg_id,
+                bin_name,
+                executable,
+            }) => {
+                bin_exes_by_pkg
+                    .entry(pkg_id)
+                    .or_default()
+                    .insert(format!("CARGO_BIN_EXE_{bin_name}"), executable);
             }
-            let meta_harness = val
-                .pointer("/target/test")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let manifest_non_harness = non_harness_by_pkg
-                .get(pkg.id.as_str())
-                .is_some_and(|set| set.contains(&target_name));
-            let is_harness = meta_harness && !manifest_non_harness;
-            let is_integration_test = target_kinds.contains(&"test");
-            test_bins.push(CompiledBinary {
-                package_name: pkg.name.clone(),
-                target_name,
-                executable: PathBuf::from(executable),
-                manifest_dir: pkg.manifest_dir().to_path_buf(),
-                extra_env: BTreeMap::new(),
-                is_harness,
-                is_integration_test,
-                fused_mod_map: HashMap::new(),
-                fused_targets: Vec::new(),
-            });
+            Some(ParsedArtifactLine::TestBinary { binary, .. }) => {
+                test_bins.push(binary);
+            }
+            None => {}
         }
     }
 
@@ -360,6 +411,114 @@ pub fn aggregate_binary_outcomes(
     (total_counts, identities, exit_code, failure_output)
 }
 
+/// Executes one compiled test binary cleanly (capturing stdout/stderr, normalizing fused test
+/// identities, and flushing `--nocapture`/`--show-output` under an `io::stderr().lock()`).
+///
+/// `extra_harness_args` (such as `--stream`'s budgeted `--test-threads=N`) are passed ONLY to
+/// standard libtest harness binaries (`bin.is_harness == true`), never `harness = false` targets.
+pub fn run_single_binary(
+    bin: &CompiledBinary,
+    test_args: &[String],
+    extra_harness_args: &[String],
+    target_tmpdir: &Path,
+    runner: Option<&[String]>,
+    show_passing_output: bool,
+) -> Result<(BinaryExecOutcome, u64, Option<String>), EngineError> {
+    let started = Instant::now();
+    let mut cmd = if let Some((runner_exe, runner_args)) = runner.and_then(|r| r.split_first()) {
+        let mut c = Command::new(runner_exe);
+        c.args(runner_args).arg(&bin.executable);
+        c
+    } else {
+        Command::new(&bin.executable)
+    };
+    cmd.current_dir(&bin.manifest_dir)
+        .env("CARGO_MANIFEST_DIR", &bin.manifest_dir)
+        .env("CARGO_PKG_NAME", &bin.package_name)
+        .env("CARGO_TARGET_TMPDIR", target_tmpdir);
+    for (k, v) in &bin.extra_env {
+        cmd.env(k, v);
+    }
+    if bin.is_harness {
+        cmd.args(extra_harness_args);
+        cmd.args(test_args);
+    }
+
+    let out = cmd.output()?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    let mut counts = TestCounts::default();
+    let mut identities = BTreeMap::new();
+    if bin.is_harness {
+        counts = TestCounts::parse_libtest_output(&stdout);
+        identities = parse_libtest_identities(&stdout, |raw_name| {
+            if !bin.fused_mod_map.is_empty()
+                && let Some((mod_ident, rest)) = raw_name.split_once("::")
+                && let Some(orig_target) = bin.fused_mod_map.get(mod_ident)
+            {
+                return format!("{}::{}::{}", bin.package_name, orig_target, rest);
+            }
+            if bin.target_kind == "bin" || bin.target_kind == "example" {
+                format!(
+                    "{}::{}:{}::{}",
+                    bin.package_name, bin.target_kind, bin.target_name, raw_name
+                )
+            } else {
+                format!("{}::{}::{}", bin.package_name, bin.target_name, raw_name)
+            }
+        });
+    }
+
+    let mut exit_code = 0i32;
+    let mut failure_output = String::new();
+    let mut failure_snippet = None;
+
+    if !out.status.success() {
+        exit_code = out.status.code().unwrap_or(101);
+        failure_output.push_str(&format!(
+            "--- failed: {}::{} ---\n",
+            bin.package_name, bin.target_name
+        ));
+        if !stdout.trim().is_empty() {
+            failure_output.push_str(&stdout);
+            if !stdout.ends_with('\n') {
+                failure_output.push('\n');
+            }
+        }
+        if !stderr.trim().is_empty() {
+            failure_output.push_str(&stderr);
+            if !stderr.ends_with('\n') {
+                failure_output.push('\n');
+            }
+        }
+        failure_snippet = Some(failure_output.clone());
+    } else if show_passing_output {
+        // Stream requested diagnostics to stderr so `--json` stdout stays machine-clean
+        // while interactive `--nocapture` / `--show-output` runs never swallow output.
+        let mut err_stream = io::stderr().lock();
+        if !stdout.is_empty() {
+            let _ = err_stream.write_all(stdout.as_bytes());
+        }
+        if !stderr.is_empty() {
+            let _ = err_stream.write_all(stderr.as_bytes());
+        }
+        let _ = err_stream.flush();
+    }
+
+    Ok((
+        BinaryExecOutcome {
+            counts,
+            identities,
+            exit_code,
+            failure_output,
+        },
+        elapsed_ms,
+        failure_snippet,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_binaries_per_item(
     binaries: &[CompiledBinary],
@@ -382,90 +541,23 @@ pub fn execute_binaries_per_item(
         .any(|a| a == "--nocapture" || a == "--show-output");
 
     let run_one = |bin: &CompiledBinary| -> Result<BinaryExecOutcome, EngineError> {
-        let started = Instant::now();
-        let mut cmd = if let Some((runner_exe, runner_args)) = runner.and_then(|r| r.split_first())
-        {
-            let mut c = Command::new(runner_exe);
-            c.args(runner_args).arg(&bin.executable);
-            c
-        } else {
-            Command::new(&bin.executable)
-        };
-        cmd.current_dir(&bin.manifest_dir)
-            .env("CARGO_MANIFEST_DIR", &bin.manifest_dir)
-            .env("CARGO_PKG_NAME", &bin.package_name)
-            .env("CARGO_TARGET_TMPDIR", target_tmpdir);
-        for (k, v) in &bin.extra_env {
-            cmd.env(k, v);
-        }
-        if bin.is_harness {
-            cmd.args(test_args);
-        }
-
-        let out = cmd.output()?;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-
-        let mut counts = TestCounts::default();
-        let mut identities = BTreeMap::new();
-        if bin.is_harness {
-            counts = TestCounts::parse_libtest_output(&stdout);
-            identities = parse_libtest_identities(&stdout, |raw_name| {
-                if !bin.fused_mod_map.is_empty()
-                    && let Some((mod_ident, rest)) = raw_name.split_once("::")
-                    && let Some(orig_target) = bin.fused_mod_map.get(mod_ident)
-                {
-                    return format!("{}::{}::{}", bin.package_name, orig_target, rest);
-                }
-                format!("{}::{}::{}", bin.package_name, bin.target_name, raw_name)
-            });
-        }
-
-        let mut exit_code = 0i32;
-        let mut failure_output = String::new();
-        let mut failure_snippet = None;
-
-        if !out.status.success() {
-            exit_code = out.status.code().unwrap_or(101);
-            failure_output.push_str(&format!(
-                "--- failed: {}::{} ---\n",
-                bin.package_name, bin.target_name
-            ));
-            if !stdout.trim().is_empty() {
-                failure_output.push_str(&stdout);
-                if !stdout.ends_with('\n') {
-                    failure_output.push('\n');
-                }
-            }
-            if !stderr.trim().is_empty() {
-                failure_output.push_str(&stderr);
-                if !stderr.ends_with('\n') {
-                    failure_output.push('\n');
-                }
-            }
-            failure_snippet = Some(failure_output.clone());
-        } else if show_passing_output {
-            // Stream requested diagnostics to stderr so `--json` stdout stays machine-clean
-            // while interactive `--nocapture` / `--show-output` runs never swallow output.
-            let mut err_stream = io::stderr().lock();
-            if !stdout.is_empty() {
-                let _ = err_stream.write_all(stdout.as_bytes());
-            }
-            if !stderr.is_empty() {
-                let _ = err_stream.write_all(stderr.as_bytes());
-            }
-            let _ = err_stream.flush();
-        }
+        let (outcome, elapsed_ms, failure_snippet) = run_single_binary(
+            bin,
+            test_args,
+            &[],
+            target_tmpdir,
+            runner,
+            show_passing_output,
+        )?;
 
         if let Ok(mut done) = progress_lock.lock() {
             *done += 1;
             sink.on_event(ProgressEvent::BinaryFinished {
                 package: bin.package_name.clone(),
                 target: bin.target_name.clone(),
-                passed: counts.passed,
-                failed: counts.failed,
-                ignored: counts.ignored,
+                passed: outcome.counts.passed,
+                failed: outcome.counts.failed,
+                ignored: outcome.counts.ignored,
                 elapsed_ms,
                 completed: *done,
                 total,
@@ -473,12 +565,7 @@ pub fn execute_binaries_per_item(
             });
         }
 
-        Ok(BinaryExecOutcome {
-            counts,
-            identities,
-            exit_code,
-            failure_output,
-        })
+        Ok(outcome)
     };
 
     let per_bin_results: Vec<Result<BinaryExecOutcome, EngineError>> =
@@ -655,7 +742,7 @@ pub fn clean_selected_packages(
     Ok(())
 }
 
-fn test_args_request_single_thread(test_args: &[String]) -> bool {
+pub fn test_args_request_single_thread(test_args: &[String]) -> bool {
     let mut iter = test_args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--test-threads=1" {
@@ -666,4 +753,10 @@ fn test_args_request_single_thread(test_args: &[String]) -> bool {
         }
     }
     false
+}
+
+pub fn test_args_specify_test_threads(test_args: &[String]) -> bool {
+    test_args
+        .iter()
+        .any(|arg| arg == "--test-threads" || arg.starts_with("--test-threads="))
 }

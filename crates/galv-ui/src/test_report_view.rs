@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 
 use galv_core::{
     pass_contract::{PassId, PassPlanSummary},
-    run_metrics::{CompareReport, ParityStatus, RunReport, ZeroLinkSummary},
+    run_metrics::{CompareReport, ParityStatus, RunReport, StreamSummary, ZeroLinkSummary},
 };
 
 use crate::phase_bar::{
@@ -127,7 +127,13 @@ pub fn render_run_report(report: &RunReport, opts: RenderOptions) -> String {
         ))
     ));
 
-    append_plans_section(&mut lines, &report.plans, report.zero_link.as_ref(), &p);
+    append_plans_section(
+        &mut lines,
+        &report.plans,
+        report.zero_link.as_ref(),
+        report.stream.as_ref(),
+        &p,
+    );
     append_notes(&mut lines, &report.notes, &p);
 
     lines.join("\n")
@@ -254,11 +260,12 @@ pub fn render_compare_report(report: &CompareReport, opts: RenderOptions) -> Str
         &p,
     ));
 
-    // 4. Plain-English Fusion / Zero-Link / Pass Plan Summary
+    // 4. Plain-English Fusion / Zero-Link / Stream / Pass Plan Summary
     append_plans_section(
         &mut lines,
         &report.accelerated.plans,
         report.accelerated.zero_link.as_ref(),
+        report.accelerated.stream.as_ref(),
         &p,
     );
     append_notes(&mut lines, &report.accelerated.notes, &p);
@@ -306,14 +313,16 @@ fn append_plans_section(
     lines: &mut Vec<String>,
     plans: &[PassPlanSummary],
     zero_link: Option<&ZeroLinkSummary>,
+    stream: Option<&StreamSummary>,
     p: &Palette,
 ) {
-    if plans.is_empty() && zero_link.is_none() {
+    if plans.is_empty() && zero_link.is_none() && stream.is_none() {
         return;
     }
 
     lines.push(String::new());
     let mut rendered_zl = false;
+    let mut rendered_stream = false;
     for plan in plans {
         if plan.pass == PassId::ZeroLink
             && let Some(zl) = zero_link
@@ -323,9 +332,18 @@ fn append_plans_section(
             rendered_zl = true;
             continue;
         }
+        if plan.pass == PassId::Stream
+            && let Some(st) = stream
+            && st.binaries_streamed > 0
+        {
+            append_stream_lines(lines, st, p);
+            rendered_stream = true;
+            continue;
+        }
         let heading = match plan.pass {
             PassId::FuseBins => "Fusion",
             PassId::ZeroLink => "Zero-Link",
+            PassId::Stream => "Stream",
             other => other.slug(),
         };
         lines.push(format!(
@@ -363,6 +381,53 @@ fn append_plans_section(
     {
         append_zero_link_lines(lines, zl, p);
     }
+    if !rendered_stream
+        && let Some(st) = stream
+        && st.binaries_streamed > 0
+    {
+        append_stream_lines(lines, st, p);
+    }
+}
+
+fn append_stream_lines(lines: &mut Vec<String>, st: &StreamSummary, p: &Palette) {
+    let ttft = st
+        .first_test_start_ms
+        .map(|ms| format!(" · first test @ {}", format_duration_ms(ms)))
+        .unwrap_or_default();
+    let ttff = st
+        .first_failure_ms
+        .map(|ms| format!(" · first failure @ {}", format_duration_ms(ms)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "{}  {} overlapped with build ({}/{} bin{}){}{}",
+        p.bold(&format!("{:<9}", "Stream")),
+        format_duration_ms(st.overlap_ms),
+        st.overlapped_binaries,
+        st.binaries_streamed,
+        if st.binaries_streamed == 1 { "" } else { "s" },
+        ttft,
+        ttff,
+    ));
+
+    let mut details = vec![
+        format!(
+            "peak {} worker{}",
+            st.peak_workers,
+            if st.peak_workers == 1 { "" } else { "s" }
+        ),
+        format!("exec span {}", format_duration_ms(st.exec_active_ms)),
+    ];
+    if st.doctests_overlapped {
+        details.push("doctests overlapped".to_string());
+    }
+    if st.history_prioritized > 0 {
+        details.push(format!("{} history-prioritized", st.history_prioritized));
+    }
+    lines.push(format!(
+        "           {} {}",
+        p.dim("└"),
+        p.dim(&details.join(" · "))
+    ));
 }
 
 fn append_zero_link_lines(lines: &mut Vec<String>, zl: &ZeroLinkSummary, p: &Palette) {
@@ -481,6 +546,7 @@ mod tests {
             exit_code: 0,
             notes: vec![],
             zero_link: None,
+            stream: None,
         };
         let acc = RunReport {
             workspace_name: "demo".into(),
@@ -506,6 +572,7 @@ mod tests {
             exit_code: 0,
             notes: vec![],
             zero_link: None,
+            stream: None,
         };
         let cmp = CompareReport {
             workspace_name: "demo".into(),

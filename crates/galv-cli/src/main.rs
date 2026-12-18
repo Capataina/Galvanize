@@ -164,6 +164,14 @@ struct TestArgs {
     #[arg(long)]
     zero_link: bool,
 
+    /// Overlap compilation and test execution with a two-gear DAG streaming scheduler.
+    #[arg(long)]
+    stream: bool,
+
+    /// Cap concurrent test-binary workers during post-compile `--stream` execution.
+    #[arg(long)]
+    stream_jobs: Option<usize>,
+
     /// Soft LRU cache budget in MB for `--zero-link` dep bundles (default 2048 MB).
     #[arg(long)]
     zero_link_max_cache: Option<u64>,
@@ -319,6 +327,7 @@ fn run_matrix_command(args: MatrixArgs) -> i32 {
         fuse_shards: FuseShardsMode::Auto,
         no_cache: true,
         zero_link_max_cache_mb: None,
+        stream_jobs: None,
     };
 
     let render_opts = RenderOptions::detect();
@@ -431,6 +440,7 @@ fn run_build_or_run_command(subcommand: &str, args: BuildRunArgs) -> i32 {
         fuse_shards: FuseShardsMode::Auto,
         no_cache: false,
         zero_link_max_cache_mb: args.zero_link_max_cache,
+        stream_jobs: None,
     };
 
     match run_cargo_subcommand_with_passes(
@@ -513,6 +523,9 @@ fn run_test_command(args: TestArgs) -> i32 {
     if args.zero_link {
         selected_ids.push(PassId::ZeroLink);
     }
+    if args.stream {
+        selected_ids.push(PassId::Stream);
+    }
     if selected_ids.is_empty()
         && let Ok(graph) = WorkspaceGraph::load(&cwd, args.manifest_path.as_deref())
         && let Ok(cfg) = GalvConfig::load_optional(&graph.workspace_root)
@@ -572,6 +585,7 @@ fn run_test_command(args: TestArgs) -> i32 {
         fuse_shards: args.fuse_shards,
         no_cache,
         zero_link_max_cache_mb: args.zero_link_max_cache,
+        stream_jobs: args.stream_jobs,
     };
 
     let render_opts = RenderOptions::detect();

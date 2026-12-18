@@ -1,9 +1,12 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use galv_core::{
@@ -11,7 +14,8 @@ use galv_core::{
     pass_contract::{PassId, PassPlanSummary},
     progress_events::{NullProgressSink, ProgressEvent, ProgressSink},
     run_metrics::{
-        LinkerTimingRecord, ParityStatus, PhaseTimings, RunReport, ZeroLinkEvent, ZeroLinkSummary,
+        LinkerTimingRecord, ParityStatus, PhaseTimings, RunReport, StreamSummary, TestCounts,
+        TestOutcome, ZeroLinkEvent, ZeroLinkSummary,
     },
     workspace_graph::{PackageInfo, WorkspaceGraph},
 };
@@ -20,14 +24,18 @@ use crate::{
     EngineError, EngineOptions, EnginePass, RunOutcome, ZeroLinkEnv,
     artifact_cache::{extract_extern_artifact_paths, record_auto_isolated},
     cargo_exec::{
-        BinaryExecOutcome, CompiledBinary, aggregate_binary_outcomes, apply_package_selection,
-        cargo_base_cmd, compile_standalone_tests, execute_binaries, execute_binaries_per_item,
-        parse_compiled_binaries, resolve_target_runner, run_doctests, target_features_satisfied,
+        BinaryExecOutcome, CompiledBinary, ParsedArtifactLine, aggregate_binary_outcomes,
+        apply_package_selection, cargo_base_cmd, compile_standalone_tests, execute_binaries,
+        execute_binaries_per_item, parse_compiled_binaries, parse_single_artifact_line,
+        resolve_target_runner, run_doctests, target_features_satisfied,
     },
     linker_timer::{
         CapturedRustcInvocation, WrapperShims, apply_linker_shim_env, apply_zero_link_env,
         captured_crate_name, detect_host_triple, parse_all_cargo_vv_rustc_invocations,
         prepare_wrapper_shims,
+    },
+    stream_scheduler::{
+        BinEnvGate, StreamHistory, StreamPlan, StreamScheduler, StreamSubmitHandle,
     },
 };
 
@@ -70,6 +78,11 @@ pub struct PipelineContext {
     pub progress: Arc<dyn ProgressSink>,
     /// Optional `--zero-link` linker environment configured by `ZeroLinkPass::prepare_build`.
     pub zero_link_env: Option<ZeroLinkEnv>,
+    /// Optional `--stream` configuration populated by `StreamPass::prepare_build`.
+    pub stream_plan: Option<StreamPlan>,
+    /// Live submitter handle when `--stream` is active so Stage 2c passes (`--fuse-bins`)
+    /// can enqueue finished shards the millisecond each finishes linking.
+    pub stream_submitter: Option<StreamSubmitHandle>,
 }
 
 impl PipelineContext {
@@ -275,6 +288,7 @@ pub fn run_vanilla_baseline(
         exit_code,
         notes: vec![],
         zero_link: None,
+        stream: None,
     };
 
     Ok(RunOutcome {
@@ -318,6 +332,8 @@ pub fn run_pipeline_in_dir(
         notes: Vec::new(),
         progress,
         zero_link_env: None,
+        stream_plan: None,
+        stream_submitter: None,
     };
 
     ctx.progress.on_event(ProgressEvent::Stage {
@@ -341,6 +357,30 @@ pub fn run_pipeline_in_dir(
 
     let wall_start = Instant::now();
     let build_start = Instant::now();
+
+    let target_tmpdir = ctx
+        .target_dir_override
+        .as_ref()
+        .map(|d| d.join("tmp"))
+        .unwrap_or_else(|| ctx.graph.target_directory.join("tmp"));
+    let runner = resolve_target_runner(&ctx.opts.cwd, &ctx.graph.workspace_root, &ctx.host_triple);
+
+    let mut active_scheduler = if !ctx.opts.no_run
+        && let Some(plan) = ctx.stream_plan.as_ref()
+    {
+        let sched = StreamScheduler::start(
+            plan,
+            wall_start,
+            ctx.opts.test_args.clone(),
+            target_tmpdir.clone(),
+            runner.clone(),
+            Arc::clone(&ctx.progress),
+        );
+        ctx.stream_submitter = Some(sched.handle());
+        Some(sched)
+    } else {
+        None
+    };
 
     let mut all_binaries: Vec<CompiledBinary> = Vec::new();
     let selected_refs: Vec<&PackageInfo> = ctx.selected_packages.iter().collect();
@@ -366,18 +406,30 @@ pub fn run_pipeline_in_dir(
         );
         apply_zero_link_env(&mut cmd, ctx.zero_link_env.as_ref());
 
-        let out = cmd.output()?;
-        if !out.status.success() {
-            return Err(EngineError::CargoFailed {
-                status: out.status.code().unwrap_or(1),
-                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            });
+        if let Some(sched) = active_scheduler.as_ref() {
+            match run_stage2_cargo_streaming(cmd, &selected_refs, &ctx.opts, sched) {
+                Ok((bins, _stderr)) => all_binaries.extend(bins),
+                Err(err) => {
+                    if let Some(s) = active_scheduler.take() {
+                        s.cancel_and_join();
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            let out = cmd.output()?;
+            if !out.status.success() {
+                return Err(EngineError::CargoFailed {
+                    status: out.status.code().unwrap_or(1),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                });
+            }
+            all_binaries.extend(parse_compiled_binaries(
+                &out.stdout,
+                &selected_refs,
+                ctx.opts.integration_only,
+            ));
         }
-        all_binaries.extend(parse_compiled_binaries(
-            &out.stdout,
-            &selected_refs,
-            ctx.opts.integration_only,
-        ));
     } else {
         let any_lib = !ctx.opts.integration_only && selected_refs.iter().any(|p| p.has_lib());
         let any_bins = selected_refs.iter().any(|p| p.has_bins());
@@ -440,16 +492,29 @@ pub fn run_pipeline_in_dir(
             );
             apply_zero_link_env(&mut cmd, ctx.zero_link_env.as_ref());
 
-            let out = cmd.output()?;
-            if !out.status.success() {
-                return Err(EngineError::CargoFailed {
-                    status: out.status.code().unwrap_or(1),
-                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-                });
-            }
+            let (stage2_bins, stderr) = if let Some(sched) = active_scheduler.as_ref() {
+                match run_stage2_cargo_streaming(cmd, &selected_refs, &ctx.opts, sched) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if let Some(s) = active_scheduler.take() {
+                            s.cancel_and_join();
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                let out = cmd.output()?;
+                if !out.status.success() {
+                    return Err(EngineError::CargoFailed {
+                        status: out.status.code().unwrap_or(1),
+                        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                    });
+                }
+                let bins =
+                    parse_compiled_binaries(&out.stdout, &selected_refs, ctx.opts.integration_only);
+                (bins, String::from_utf8_lossy(&out.stderr).to_string())
+            };
 
-            let stage2_bins =
-                parse_compiled_binaries(&out.stdout, &selected_refs, ctx.opts.integration_only);
             for bin in &stage2_bins {
                 if bin.is_integration_test {
                     ctx.already_built_integration_tests
@@ -459,7 +524,6 @@ pub fn run_pipeline_in_dir(
             all_binaries.extend(stage2_bins);
 
             if need_vv_capture {
-                let stderr = String::from_utf8_lossy(&out.stderr);
                 // Cargo always executes `rustc` with `workspace_root` as its working directory
                 // (even when `galv` is invoked from a subdirectory or via `--manifest-path`).
                 let invocations =
@@ -471,9 +535,24 @@ pub fn run_pipeline_in_dir(
 
     // Stage 2c: Let each active pass build its custom binaries (e.g. fused integration bins).
     for pass in passes {
-        let built = pass.build_stage_binaries(&mut ctx)?;
-        all_binaries.extend(built);
+        match pass.build_stage_binaries(&mut ctx) {
+            Ok(built) => {
+                if let Some(sched) = active_scheduler.as_ref() {
+                    for bin in &built {
+                        sched.push(bin.clone());
+                    }
+                }
+                all_binaries.extend(built);
+            }
+            Err(err) => {
+                if let Some(s) = active_scheduler.take() {
+                    s.cancel_and_join();
+                }
+                return Err(err);
+            }
+        }
     }
+    ctx.stream_submitter = None;
 
     let build_ms = build_start.elapsed().as_millis() as u64;
     let linker_records = LinkerTimingRecord::read_jsonl(&ctx.linker_log);
@@ -491,25 +570,153 @@ pub fn run_pipeline_in_dir(
 
     // Stage 3: Let execution-layer passes schedule/filter/wrap binaries prior to running.
     for pass in passes {
-        pass.transform_execution(&mut ctx, &mut all_binaries)?;
+        if let Err(err) = pass.transform_execution(&mut ctx, &mut all_binaries) {
+            if let Some(s) = active_scheduler.take() {
+                s.cancel_and_join();
+            }
+            return Err(err);
+        }
     }
 
-    // Stage 4: Execute all test binaries serially (matching `cargo test` and `run_vanilla_baseline`
-    // so build/link passes never claim hidden concurrency wins before Pass #3 `--stream`).
-    // Layer 2 fail-closed safety: if any fused shard exits non-zero (hidden library process-global
-    // singleton collision or abort), re-verify that shard's targets standalone so fusion never
-    // produces a false failure or drops tests on abort (0ms overhead when all shards pass).
+    // Stage 4: Execute test binaries (+ doctests unless --integration-only or --no-run).
+    // When `--stream` is active, binaries were already executing during Stage 2/2c under Compile
+    // Gear; now we shift to full Exec Gear, overlap `cargo test --doc` (since Stage 2/2c released
+    // `.cargo-lock`), and run Layer-2 surgical standalone re-verification once doctests finish.
     let run_start = Instant::now();
-    let (counts, identities, exit_code, failure_output) = if ctx.opts.no_run {
-        (Default::default(), Default::default(), 0, String::new())
-    } else {
-        let target_tmpdir = ctx
-            .target_dir_override
+    let (counts, identities, exit_code, failure_output, stream_summary): (
+        TestCounts,
+        BTreeMap<String, TestOutcome>,
+        i32,
+        String,
+        Option<StreamSummary>,
+    ) = if let Some(sched) = active_scheduler {
+        sched.mark_compile_finished();
+
+        let is_strict_serial = ctx
+            .stream_plan
             .as_ref()
-            .map(|d| d.join("tmp"))
-            .unwrap_or_else(|| ctx.graph.target_directory.join("tmp"));
-        let runner =
-            resolve_target_runner(&ctx.opts.cwd, &ctx.graph.workspace_root, &ctx.host_triple);
+            .is_some_and(|p| p.budget.strict_serial);
+        let should_run_doctests =
+            !ctx.opts.integration_only && ctx.selected_packages.iter().any(|p| p.has_lib());
+        // Never overlap doctests when `--test-threads=1` enforces strict serial mode.
+        let overlap_doctests = should_run_doctests && !is_strict_serial;
+        let doctest_handle = if overlap_doctests {
+            ctx.progress.on_event(ProgressEvent::Stage {
+                phase: "doctests",
+                detail: "running doctests (overlapped)".to_string(),
+            });
+            let doc_opts = ctx.opts.clone();
+            let doc_pkgs = ctx.selected_packages.clone();
+            let doc_triple = ctx.host_triple.clone();
+            let doc_shims = ctx.shims.clone();
+            let doc_target = ctx.target_dir_override.clone();
+            Some(thread::spawn(move || {
+                let mut dc = TestCounts::default();
+                let mut dids = BTreeMap::new();
+                let mut dec = 0i32;
+                let mut dfail = String::new();
+                let refs: Vec<&PackageInfo> = doc_pkgs.iter().collect();
+                let res = run_doctests(
+                    &doc_opts,
+                    &refs,
+                    &doc_triple,
+                    &doc_shims,
+                    doc_target.as_deref(),
+                    &mut dc,
+                    &mut dids,
+                    &mut dec,
+                    &mut dfail,
+                );
+                res.map(|()| (dc, dids, dec, dfail))
+            }))
+        } else {
+            None
+        };
+
+        // Always join any spawned doctest thread on BOTH success and error before returning or
+        // releasing compare/matrix target locks, preventing detached `cargo test --doc` children.
+        let sched_res = sched.finish(overlap_doctests);
+        let doc_join_res = doctest_handle.map(|handle| {
+            handle.join().map_err(|_| EngineError::RustcFailed {
+                status: 1,
+                stderr: "overlapped doctest thread panicked".to_string(),
+            })
+        });
+
+        let (streamed_results, summary) = sched_res?;
+        let doc_outcome = match doc_join_res {
+            Some(joined) => Some(joined??),
+            None => None,
+        };
+
+        let mut streamed_bins: Vec<CompiledBinary> = Vec::with_capacity(streamed_results.len());
+        let mut per_bin: Vec<BinaryExecOutcome> = Vec::with_capacity(streamed_results.len());
+        let mut durations_ms: Vec<u64> = Vec::with_capacity(streamed_results.len());
+        for sr in streamed_results {
+            streamed_bins.push(sr.binary);
+            per_bin.push(sr.outcome);
+            durations_ms.push(sr.duration_ms);
+        }
+
+        verify_failed_fused_shards(
+            &mut ctx,
+            &streamed_bins,
+            &mut per_bin,
+            &target_tmpdir,
+            runner.as_deref(),
+        );
+
+        // Persist authoritative post-verification outcomes under an advisory lock so concurrent
+        // runs on different packages never clobber each other's stream history.
+        if let Some(plan) = ctx.stream_plan.as_ref()
+            && plan.use_history
+        {
+            let updates: Vec<(String, u64, bool)> = streamed_bins
+                .iter()
+                .zip(per_bin.iter())
+                .zip(durations_ms.iter())
+                .map(|((bin, out), &dur)| (StreamHistory::key_for(bin), dur, out.exit_code != 0))
+                .collect();
+            StreamHistory::merge_and_save_locked(&plan.history_path, &updates);
+        }
+
+        let (mut c, mut ids, mut ec, mut fail) = aggregate_binary_outcomes(per_bin);
+        if let Some((dc, dids, dec, dfail)) = doc_outcome {
+            c.add(dc);
+            ids.extend(dids);
+            if ec == 0 && dec != 0 {
+                ec = dec;
+            }
+            fail.push_str(&dfail);
+        } else if should_run_doctests {
+            // Strict serial mode (`--test-threads=1`): run doctests strictly after all binaries.
+            ctx.progress.on_event(ProgressEvent::Stage {
+                phase: "doctests",
+                detail: "running doctests".to_string(),
+            });
+            let pkg_refs: Vec<&PackageInfo> = ctx.selected_packages.iter().collect();
+            run_doctests(
+                &ctx.opts,
+                &pkg_refs,
+                &ctx.host_triple,
+                &ctx.shims,
+                ctx.target_dir_override.as_deref(),
+                &mut c,
+                &mut ids,
+                &mut ec,
+                &mut fail,
+            )?;
+        }
+        (c, ids, ec, fail, Some(summary))
+    } else if ctx.opts.no_run {
+        (
+            Default::default(),
+            Default::default(),
+            0,
+            String::new(),
+            None,
+        )
+    } else {
         ctx.progress.on_event(ProgressEvent::Stage {
             phase: "run",
             detail: format!("running {} test binary(ies) serially", all_binaries.len()),
@@ -523,126 +730,13 @@ pub fn run_pipeline_in_dir(
             ctx.progress.as_ref(),
         )?;
 
-        let pkg_refs: Vec<&PackageInfo> = ctx.selected_packages.iter().collect();
-        for (idx, bin) in all_binaries.iter().enumerate() {
-            if per_bin[idx].exit_code == 0 || bin.fused_targets.is_empty() {
-                continue;
-            }
-            let Some(pkg) = ctx
-                .selected_packages
-                .iter()
-                .find(|p| p.name == bin.package_name)
-            else {
-                continue;
-            };
-            // Surgical fail-closed verification:
-            // - If libtest reported specific failing test identities (e.g. 1 timing-sensitive
-            //   file out of 86 in `tokio`), re-verify ONLY those failing target file(s) standalone
-            //   and splice their authoritative outcomes back into the shard.
-            // - If the fused binary aborted/crashed before completing (`failed == 0` or no
-            //   mapped failing target), re-verify the entire shard standalone so zero tests drop.
-            let failed_target_names: HashSet<String> = per_bin[idx]
-                .identities
-                .iter()
-                .filter(|(_, outcome)| **outcome == galv_core::run_metrics::TestOutcome::Failed)
-                .filter_map(|(key, _)| key.split("::").nth(1).map(str::to_string))
-                .collect();
-            let surgical_targets: Vec<galv_core::workspace_graph::TargetInfo> =
-                if !failed_target_names.is_empty() && per_bin[idx].counts.failed > 0 {
-                    bin.fused_targets
-                        .iter()
-                        .filter(|t| failed_target_names.contains(&t.name))
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            let is_surgical =
-                !surgical_targets.is_empty() && surgical_targets.len() < bin.fused_targets.len();
-            let targets_to_verify = if is_surgical {
-                surgical_targets
-            } else {
-                bin.fused_targets.clone()
-            };
-
-            ctx.progress.on_event(ProgressEvent::Stage {
-                phase: "verify",
-                detail: format!(
-                    "re-verifying {} ({} target(s)) standalone after non-zero exit",
-                    bin.target_name,
-                    targets_to_verify.len()
-                ),
-            });
-            if let Ok(standalone_bins) = compile_standalone_tests(
-                &ctx.opts,
-                &pkg_refs,
-                pkg,
-                &targets_to_verify,
-                &ctx.host_triple,
-                &ctx.shims,
-                &ctx.linker_log,
-                ctx.target_dir_override.as_deref(),
-                ctx.zero_link_env.as_ref(),
-            ) && let Ok((s_counts, s_ids, s_exit, s_fail)) = execute_binaries(
-                &standalone_bins,
-                &ctx.opts.test_args,
-                &target_tmpdir,
-                runner.as_deref(),
-                false,
-                ctx.progress.as_ref(),
-            ) {
-                if s_exit == 0 {
-                    let isolated_names: Vec<String> =
-                        targets_to_verify.iter().map(|t| t.name.clone()).collect();
-                    if !ctx.opts.no_cache {
-                        record_auto_isolated(&ctx.effective_galv_dir(), &pkg.name, &isolated_names);
-                    }
-                    ctx.notes.push(format!(
-                        "{}: suspected process-state collision in {} — verified [{}] standalone (passed; auto-isolated for future runs)",
-                        pkg.name,
-                        bin.target_name,
-                        isolated_names.join(", ")
-                    ));
-                }
-                if is_surgical {
-                    let verified_set: HashSet<&str> =
-                        targets_to_verify.iter().map(|t| t.name.as_str()).collect();
-                    let mut merged_ids = per_bin[idx].identities.clone();
-                    merged_ids.retain(|k, _| {
-                        k.split("::")
-                            .nth(1)
-                            .is_none_or(|t| !verified_set.contains(t))
-                    });
-                    merged_ids.extend(s_ids);
-                    let mut merged_counts = galv_core::run_metrics::TestCounts::default();
-                    for outcome in merged_ids.values() {
-                        match outcome {
-                            galv_core::run_metrics::TestOutcome::Ok => merged_counts.passed += 1,
-                            galv_core::run_metrics::TestOutcome::Failed => {
-                                merged_counts.failed += 1
-                            }
-                            galv_core::run_metrics::TestOutcome::Ignored => {
-                                merged_counts.ignored += 1
-                            }
-                        }
-                    }
-                    merged_counts.filtered_out = per_bin[idx].counts.filtered_out;
-                    per_bin[idx] = BinaryExecOutcome {
-                        counts: merged_counts,
-                        identities: merged_ids,
-                        exit_code: s_exit,
-                        failure_output: s_fail,
-                    };
-                } else {
-                    per_bin[idx] = BinaryExecOutcome {
-                        counts: s_counts,
-                        identities: s_ids,
-                        exit_code: s_exit,
-                        failure_output: s_fail,
-                    };
-                }
-            }
-        }
+        verify_failed_fused_shards(
+            &mut ctx,
+            &all_binaries,
+            &mut per_bin,
+            &target_tmpdir,
+            runner.as_deref(),
+        );
 
         let (mut c, mut ids, mut ec, mut fail) = aggregate_binary_outcomes(per_bin);
         if !ctx.opts.integration_only {
@@ -650,6 +744,7 @@ pub fn run_pipeline_in_dir(
                 phase: "doctests",
                 detail: "running doctests".to_string(),
             });
+            let pkg_refs: Vec<&PackageInfo> = ctx.selected_packages.iter().collect();
             run_doctests(
                 &ctx.opts,
                 &pkg_refs,
@@ -662,7 +757,7 @@ pub fn run_pipeline_in_dir(
                 &mut fail,
             )?;
         }
-        (c, ids, ec, fail)
+        (c, ids, ec, fail, None)
     };
     let run_ms = run_start.elapsed().as_millis() as u64;
     let wall_ms = wall_start.elapsed().as_millis() as u64;
@@ -710,18 +805,40 @@ pub fn run_pipeline_in_dir(
         ),
     });
 
-    let report = RunReport {
-        workspace_name,
-        passes: pass_ids,
-        plans: ctx.plans,
-        timings: PhaseTimings::from_phases(
+    if let Some(st) = &stream_summary {
+        ctx.progress.on_event(ProgressEvent::PhaseSummary {
+            phase: "stream",
+            detail: format!(
+                "{}/{} bin(s) overlapped · {}ms saved · peak {} worker(s)",
+                st.overlapped_binaries, st.binaries_streamed, st.overlap_ms, st.peak_workers
+            ),
+        });
+    }
+
+    let timings = if stream_summary.is_some() {
+        PhaseTimings::from_overlapping_phases(
+            build_ms,
+            link_ms,
+            wall_ms,
+            bytes_written,
+            binaries_linked,
+        )
+    } else {
+        PhaseTimings::from_phases(
             build_ms,
             link_ms,
             run_ms,
             wall_ms,
             bytes_written,
             binaries_linked,
-        ),
+        )
+    };
+
+    let report = RunReport {
+        workspace_name,
+        passes: pass_ids,
+        plans: ctx.plans,
+        timings,
         counts,
         test_outcomes: identities,
         parity: ParityStatus::ObservedOnly {
@@ -730,6 +847,7 @@ pub fn run_pipeline_in_dir(
         exit_code,
         notes: ctx.notes,
         zero_link: zero_link_summary,
+        stream: stream_summary,
     };
 
     Ok(RunOutcome {
@@ -782,6 +900,8 @@ pub fn run_cargo_subcommand_with_passes(
         notes: Vec::new(),
         progress: Arc::new(NullProgressSink),
         zero_link_env: None,
+        stream_plan: None,
+        stream_submitter: None,
     };
 
     for pass in passes {
@@ -822,6 +942,210 @@ pub fn run_cargo_subcommand_with_passes(
         bins_linked,
         zl_summary,
     ))
+}
+
+/// Spawns Stage 2 `cargo test --no-run --message-format=json` with piped `stdout`/`stderr`,
+/// draining `stderr` on a dedicated thread (avoiding 64 KB pipe deadlocks on `-vv`) while
+/// streaming every ready test executable through `BinEnvGate` directly into `StreamScheduler`.
+fn run_stage2_cargo_streaming(
+    mut cmd: Command,
+    selected_refs: &[&PackageInfo],
+    opts: &EngineOptions,
+    scheduler: &StreamScheduler,
+) -> Result<(Vec<CompiledBinary>, String), EngineError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let child_stdout = child.stdout.take().expect("piped stdout");
+    let child_stderr = child.stderr.take().expect("piped stderr");
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(child_stderr);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+
+    let pkg_by_id: HashMap<&str, &PackageInfo> =
+        selected_refs.iter().map(|p| (p.id.as_str(), *p)).collect();
+    let non_harness_by_pkg: HashMap<&str, HashSet<String>> = selected_refs
+        .iter()
+        .map(|p| (p.id.as_str(), p.non_harness_test_names()))
+        .collect();
+
+    let mut gate = BinEnvGate::from_packages(selected_refs, opts);
+    let mut emitted_bins = Vec::new();
+    let mut stdout_reader = BufReader::new(child_stdout);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = stdout_reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        match parse_single_artifact_line(
+            &line,
+            &pkg_by_id,
+            &non_harness_by_pkg,
+            opts.integration_only,
+        ) {
+            Some(ParsedArtifactLine::BinExe {
+                pkg_id,
+                bin_name,
+                executable,
+            }) => {
+                let released = gate.register_bin_exe(&pkg_id, &bin_name, executable);
+                scheduler.push_batch(released.clone());
+                emitted_bins.extend(released);
+            }
+            Some(ParsedArtifactLine::TestBinary { pkg_id, binary }) => {
+                if let Some(ready) = gate.submit_test(&pkg_id, binary) {
+                    scheduler.push(ready.clone());
+                    emitted_bins.push(ready);
+                }
+            }
+            None => {}
+        }
+    }
+
+    let status = child.wait()?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        return Err(EngineError::CargoFailed {
+            status: status.code().unwrap_or(1),
+            stderr,
+        });
+    }
+
+    let flushed = gate.flush_all();
+    scheduler.push_batch(flushed.clone());
+    emitted_bins.extend(flushed);
+
+    Ok((emitted_bins, stderr))
+}
+
+/// Layer-2 fail-closed surgical re-verification shared by both serial and `--stream` execution:
+/// if any fused shard exited non-zero, re-verifies only its failing target(s) (or full shard on
+/// crash/abort) standalone and splices authoritative outcomes so fusion never drops or misreports.
+fn verify_failed_fused_shards(
+    ctx: &mut PipelineContext,
+    binaries: &[CompiledBinary],
+    per_bin: &mut [BinaryExecOutcome],
+    target_tmpdir: &Path,
+    runner: Option<&[String]>,
+) {
+    let pkg_refs: Vec<&PackageInfo> = ctx.selected_packages.iter().collect();
+    for (idx, bin) in binaries.iter().enumerate() {
+        if per_bin[idx].exit_code == 0 || bin.fused_targets.is_empty() {
+            continue;
+        }
+        let Some(pkg) = ctx
+            .selected_packages
+            .iter()
+            .find(|p| p.name == bin.package_name)
+        else {
+            continue;
+        };
+
+        let failed_target_names: HashSet<String> = per_bin[idx]
+            .identities
+            .iter()
+            .filter(|(_, outcome)| **outcome == TestOutcome::Failed)
+            .filter_map(|(key, _)| key.split("::").nth(1).map(str::to_string))
+            .collect();
+        let surgical_targets: Vec<galv_core::workspace_graph::TargetInfo> =
+            if !failed_target_names.is_empty() && per_bin[idx].counts.failed > 0 {
+                bin.fused_targets
+                    .iter()
+                    .filter(|t| failed_target_names.contains(&t.name))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let is_surgical =
+            !surgical_targets.is_empty() && surgical_targets.len() < bin.fused_targets.len();
+        let targets_to_verify = if is_surgical {
+            surgical_targets
+        } else {
+            bin.fused_targets.clone()
+        };
+
+        ctx.progress.on_event(ProgressEvent::Stage {
+            phase: "verify",
+            detail: format!(
+                "re-verifying {} ({} target(s)) standalone after non-zero exit",
+                bin.target_name,
+                targets_to_verify.len()
+            ),
+        });
+        if let Ok(standalone_bins) = compile_standalone_tests(
+            &ctx.opts,
+            &pkg_refs,
+            pkg,
+            &targets_to_verify,
+            &ctx.host_triple,
+            &ctx.shims,
+            &ctx.linker_log,
+            ctx.target_dir_override.as_deref(),
+            ctx.zero_link_env.as_ref(),
+        ) && let Ok((s_counts, s_ids, s_exit, s_fail)) = execute_binaries(
+            &standalone_bins,
+            &ctx.opts.test_args,
+            target_tmpdir,
+            runner,
+            false,
+            ctx.progress.as_ref(),
+        ) {
+            if s_exit == 0 {
+                let isolated_names: Vec<String> =
+                    targets_to_verify.iter().map(|t| t.name.clone()).collect();
+                if !ctx.opts.no_cache {
+                    record_auto_isolated(&ctx.effective_galv_dir(), &pkg.name, &isolated_names);
+                }
+                ctx.notes.push(format!(
+                    "{}: suspected process-state collision in {} — verified [{}] standalone (passed; auto-isolated for future runs)",
+                    pkg.name,
+                    bin.target_name,
+                    isolated_names.join(", ")
+                ));
+            }
+            if is_surgical {
+                let verified_set: HashSet<&str> =
+                    targets_to_verify.iter().map(|t| t.name.as_str()).collect();
+                let mut merged_ids = per_bin[idx].identities.clone();
+                merged_ids.retain(|k, _| {
+                    k.split("::")
+                        .nth(1)
+                        .is_none_or(|t| !verified_set.contains(t))
+                });
+                merged_ids.extend(s_ids);
+                let mut merged_counts = TestCounts::default();
+                for outcome in merged_ids.values() {
+                    match outcome {
+                        TestOutcome::Ok => merged_counts.passed += 1,
+                        TestOutcome::Failed => merged_counts.failed += 1,
+                        TestOutcome::Ignored => merged_counts.ignored += 1,
+                    }
+                }
+                merged_counts.filtered_out = per_bin[idx].counts.filtered_out;
+                per_bin[idx] = BinaryExecOutcome {
+                    counts: merged_counts,
+                    identities: merged_ids,
+                    exit_code: s_exit,
+                    failure_output: s_fail,
+                };
+            } else {
+                per_bin[idx] = BinaryExecOutcome {
+                    counts: s_counts,
+                    identities: s_ids,
+                    exit_code: s_exit,
+                    failure_output: s_fail,
+                };
+            }
+        }
+    }
 }
 
 pub fn make_run_dir(galv_dir: &Path, label: &str) -> Result<PathBuf, EngineError> {
