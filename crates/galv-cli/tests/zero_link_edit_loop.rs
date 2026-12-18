@@ -25,7 +25,7 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
         ],
     );
 
-    // 1. Cold run: builds Tier 1 (ext) and Tier 2 (ws) dep-bundles.
+    // 1. Cold run: builds Tier 1 (sysroot) dep-bundle once while keeping the selected crate on hot args.
     let cold = common::run_galv(
         fixture.path(),
         &["test", "--zero-link", "--integration-only", "--json"],
@@ -38,11 +38,14 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
     let cold_report: RunReport = serde_json::from_slice(&cold.stdout).expect("valid cold JSON");
     assert_eq!(cold_report.counts.passed, 2);
     let cold_zl = cold_report.zero_link.expect("cold zero_link summary");
-    assert!(cold_zl.ext_bundles_built >= 1, "expected ext bundle built");
-    assert!(cold_zl.ws_bundles_built >= 1, "expected ws bundle built");
+    assert!(
+        (1..=2).contains(&cold_zl.sysroot_bundles_built),
+        "expected 1-2 shared sysroot bundles (test + optional bin), got: {cold_zl:?}"
+    );
+    assert!(cold_zl.sysroot_cache_hits >= 1);
     assert_eq!(cold_zl.fallbacks, 0);
 
-    // 2. Edit integration test ONLY -> BOTH Tier 1 (ext) AND Tier 2 (ws) MUST be 100% cache hits!
+    // 2. Edit integration test ONLY -> 0 bundles rebuilt (100% cache hit!).
     fs::write(
         fixture.path().join("tests/t1.rs"),
         "#[test]\nfn check_one() { assert_eq!(zl_edit_loop::double(5), 10); }\n",
@@ -64,19 +67,19 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
         .zero_link
         .expect("test-edit zero_link summary");
     assert_eq!(
-        te_zl.ext_bundles_built, 0,
-        "editing tests/t1.rs must NOT rebuild Tier 1 ext bundle: {te_zl:?}"
+        te_zl.sysroot_bundles_built, 0,
+        "editing tests/t1.rs must NOT rebuild Tier 1 sysroot bundle: {te_zl:?}"
     );
     assert_eq!(
-        te_zl.ws_bundles_built, 0,
-        "editing tests/t1.rs must NOT rebuild Tier 2 ws bundle: {te_zl:?}"
+        te_zl.deps_bundles_built, 0,
+        "editing tests/t1.rs must NOT rebuild Tier 2 deps bundle: {te_zl:?}"
     );
     assert!(te_zl.hot_links >= 1);
     assert_eq!(te_zl.fallbacks, 0);
 
     // 3. Edit `src/lib.rs` (changing length + content so Cargo always detects the edit even
-    //    within coarse filesystem mtime granularity) -> Tier 1 (ext) MUST STILL be 0 builds,
-    //    while Tier 2 (ws) rebuilds cleanly and tests observe the broken implementation.
+    //    within coarse filesystem mtime granularity) -> STILL 0 bundle rebuilds because selected
+    //    crate `.rlib` stays on hot args, while tests immediately observe the broken implementation.
     fs::write(
         fixture.path().join("src/lib.rs"),
         "pub fn double(x: i32) -> i32 { x * 3 + 100 }\n",
@@ -88,7 +91,7 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
     );
     assert!(
         !lib_edit.status.success(),
-        "expected tests to FAIL after changing src/lib.rs double() to x * 3"
+        "expected tests to FAIL after changing src/lib.rs double() to x * 3 + 100"
     );
     let lib_edit_report: RunReport =
         serde_json::from_slice(&lib_edit.stdout).expect("valid lib-edit JSON");
@@ -97,13 +100,14 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
         .zero_link
         .expect("lib-edit zero_link summary");
     assert_eq!(
-        le_zl.ext_bundles_built, 0,
-        "editing src/lib.rs must NOT rebuild Tier 1 ext bundle: {le_zl:?}"
+        le_zl.sysroot_bundles_built, 0,
+        "editing src/lib.rs must NOT rebuild Tier 1 sysroot bundle: {le_zl:?}"
     );
-    assert!(
-        le_zl.ws_bundles_built >= 1,
-        "editing src/lib.rs must rebuild Tier 2 ws bundle: {le_zl:?}"
+    assert_eq!(
+        le_zl.deps_bundles_built, 0,
+        "editing src/lib.rs must NOT rebuild Tier 2 deps bundle: {le_zl:?}"
     );
+    assert!(le_zl.hot_links >= 2);
     assert_eq!(le_zl.fallbacks, 0);
 
     // 4. `galv run --zero-link` builds and runs the binary cleanly.

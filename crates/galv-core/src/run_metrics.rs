@@ -269,14 +269,14 @@ impl ParityStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ZeroLinkEvent {
     HotLink {
-        ext_bundle_built: bool,
-        ext_bundle_ms: u64,
-        ext_bundle_bytes: u64,
-        ext_rlib_count: usize,
-        ws_bundle_built: bool,
-        ws_bundle_ms: u64,
-        ws_bundle_bytes: u64,
-        ws_rlib_count: usize,
+        sysroot_bundle_built: bool,
+        sysroot_bundle_ms: u64,
+        sysroot_bundle_bytes: u64,
+        sysroot_rlib_count: usize,
+        deps_bundle_built: bool,
+        deps_bundle_ms: u64,
+        deps_bundle_bytes: u64,
+        deps_rlib_count: usize,
         hot_link_ms: u64,
         output_bytes: u64,
     },
@@ -302,16 +302,24 @@ impl ZeroLinkEvent {
 /// Aggregated `--zero-link` telemetry attached to a `RunReport` for terminal & JSON receipts.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZeroLinkSummary {
-    pub ext_bundles_built: usize,
-    pub ext_bundle_build_ms: u64,
-    pub ext_bundle_bytes: u64,
-    pub ws_bundles_built: usize,
-    pub ws_bundle_build_ms: u64,
-    pub ws_bundle_bytes: u64,
+    #[serde(alias = "ext_bundles_built")]
+    pub sysroot_bundles_built: usize,
+    #[serde(alias = "ext_bundle_build_ms")]
+    pub sysroot_bundle_build_ms: u64,
+    #[serde(alias = "ext_bundle_bytes")]
+    pub sysroot_bundle_bytes: u64,
+    #[serde(alias = "ws_bundles_built")]
+    pub deps_bundles_built: usize,
+    #[serde(alias = "ws_bundle_build_ms")]
+    pub deps_bundle_build_ms: u64,
+    #[serde(alias = "ws_bundle_bytes")]
+    pub deps_bundle_bytes: u64,
     pub hot_links: usize,
     pub hot_link_total_ms: u64,
-    pub ext_cache_hits: usize,
-    pub ws_cache_hits: usize,
+    #[serde(alias = "ext_cache_hits")]
+    pub sysroot_cache_hits: usize,
+    #[serde(alias = "ws_cache_hits")]
+    pub deps_cache_hits: usize,
     pub pass_throughs: usize,
     pub fallbacks: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -324,32 +332,32 @@ impl ZeroLinkSummary {
         for ev in events {
             match ev {
                 ZeroLinkEvent::HotLink {
-                    ext_bundle_built,
-                    ext_bundle_ms,
-                    ext_bundle_bytes,
-                    ws_bundle_built,
-                    ws_bundle_ms,
-                    ws_bundle_bytes,
-                    ws_rlib_count,
+                    sysroot_bundle_built,
+                    sysroot_bundle_ms,
+                    sysroot_bundle_bytes,
+                    deps_bundle_built,
+                    deps_bundle_ms,
+                    deps_bundle_bytes,
+                    deps_rlib_count,
                     hot_link_ms,
                     ..
                 } => {
                     s.hot_links += 1;
                     s.hot_link_total_ms += *hot_link_ms;
-                    if *ext_bundle_built {
-                        s.ext_bundles_built += 1;
-                        s.ext_bundle_build_ms += *ext_bundle_ms;
-                        s.ext_bundle_bytes += *ext_bundle_bytes;
+                    if *sysroot_bundle_built {
+                        s.sysroot_bundles_built += 1;
+                        s.sysroot_bundle_build_ms += *sysroot_bundle_ms;
+                        s.sysroot_bundle_bytes += *sysroot_bundle_bytes;
                     } else {
-                        s.ext_cache_hits += 1;
+                        s.sysroot_cache_hits += 1;
                     }
-                    if *ws_rlib_count > 0 {
-                        if *ws_bundle_built {
-                            s.ws_bundles_built += 1;
-                            s.ws_bundle_build_ms += *ws_bundle_ms;
-                            s.ws_bundle_bytes += *ws_bundle_bytes;
+                    if *deps_rlib_count > 0 {
+                        if *deps_bundle_built {
+                            s.deps_bundles_built += 1;
+                            s.deps_bundle_build_ms += *deps_bundle_ms;
+                            s.deps_bundle_bytes += *deps_bundle_bytes;
                         } else {
-                            s.ws_cache_hits += 1;
+                            s.deps_cache_hits += 1;
                         }
                     }
                 }

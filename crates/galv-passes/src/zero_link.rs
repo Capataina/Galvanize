@@ -12,8 +12,9 @@ use galv_engine::{EngineError, EnginePass, ZeroLinkEnv, pipeline_runner::Pipelin
 use self::dep_graph_audit::audit_zero_link_workspace;
 
 /// Pass #2 (`--zero-link`): splits static links into a 2-tier cached shared dep-bundle
-/// (`libgalv_ext_<hash>` for sysroot + third-party `.rlib`s, `libgalv_ws_<hash>` for
-/// workspace `.rlib`s) and links only changed crate `.rcgu.o` objects on every build/edit.
+/// (`libgalv_sysroot_<hash>` for Rust sysroot `.rlib`s, `libgalv_deps_<hash>` for third-party
+/// and non-selected upstream `.rlib`s via superset reuse) while keeping selected workspace crates
+/// on hot args for dead-stripping and zero-rebuild edit loops.
 #[derive(Debug, Default)]
 pub struct ZeroLinkPass;
 
@@ -62,8 +63,12 @@ impl EnginePass for ZeroLinkPass {
 
         let dep_bundles_dir = ctx.effective_galv_dir().join("dep-bundles");
         let log_path = ctx.run_dir.join("zero_link.jsonl");
-        let mut ws_crates: Vec<String> = ctx.graph.workspace_crate_names().into_iter().collect();
-        ws_crates.sort_unstable();
+        let mut hot_crates: Vec<String> = ctx
+            .graph
+            .hot_crate_names(&ctx.selected_packages)
+            .into_iter()
+            .collect();
+        hot_crates.sort_unstable();
         let max_cache_mb = ctx
             .opts
             .zero_link_max_cache_mb
@@ -72,7 +77,7 @@ impl EnginePass for ZeroLinkPass {
         ctx.zero_link_env = Some(ZeroLinkEnv {
             dep_bundles_dir,
             log_path,
-            ws_crates_csv: ws_crates.join(","),
+            ws_crates_csv: hot_crates.join(","),
             exclude_crates_csv: ctx.config.zero_link.exclude_crates.join(","),
             max_cache_mb,
         });

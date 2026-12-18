@@ -400,6 +400,7 @@ mod tests {
             edition: "2024".into(),
             targets,
             features: Default::default(),
+            dependencies: Vec::new(),
         }
     }
 

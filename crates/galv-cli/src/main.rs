@@ -445,13 +445,13 @@ fn run_build_or_run_command(subcommand: &str, args: BuildRunArgs) -> i32 {
                 && (z.hot_links > 0 || z.fallbacks > 0)
             {
                 eprintln!(
-                    "[galv] {subcommand} --zero-link: {:.2}s wall (link {}ms · {} bin(s) · {} hot / {} ext built / {} ws built / {} fallback)",
+                    "[galv] {subcommand} --zero-link: {:.2}s wall (link {}ms · {} bin(s) · {} hot / {} sysroot built / {} deps built / {} fallback)",
                     wall_ms as f64 / 1000.0,
                     link_ms,
                     bins_linked,
                     z.hot_links,
-                    z.ext_bundles_built,
-                    z.ws_bundles_built,
+                    z.sysroot_bundles_built,
+                    z.deps_bundles_built,
                     z.fallbacks
                 );
             }
