@@ -8,8 +8,9 @@ use std::process::{self, Command};
 use clap::{Args, Parser, Subcommand};
 
 use crate::bench_scorecard::{
-    BenchRunConfig, format_live_repo_summary, load_corpus, render_scorecard_markdown,
-    render_scorecard_terminal, repo_spec_from_ad_hoc, run_repo_benchmark, save_scorecard_json,
+    BenchPassMode, BenchRunConfig, format_live_repo_summary, load_corpus,
+    render_scorecard_markdown, render_scorecard_terminal, repo_spec_from_ad_hoc,
+    run_repo_benchmark, save_scorecard_json,
 };
 
 #[derive(Debug, Parser)]
@@ -69,6 +70,10 @@ struct BenchArgs {
     /// Print a GitHub-flavored Markdown scorecard table instead of terminal box columns.
     #[arg(long)]
     markdown: bool,
+
+    /// Pass mode to benchmark: `fuse-bins` (default), `zero-link`, `both`, `matrix`, or `matrix-cold`.
+    #[arg(long, default_value = "fuse-bins")]
+    pass: String,
 
     /// Per-repository timeout in seconds.
     #[arg(long, default_value_t = 900)]
@@ -150,9 +155,24 @@ fn run_bench(args: BenchArgs) -> i32 {
         }
     };
 
+    let pass_mode = match args.pass.to_ascii_lowercase().as_str() {
+        "fuse-bins" | "fuse" => BenchPassMode::FuseBins,
+        "zero-link" | "zl" => BenchPassMode::ZeroLink,
+        "both" => BenchPassMode::Both,
+        "matrix" | "matrix-both" => BenchPassMode::MatrixBoth,
+        "matrix-cold" => BenchPassMode::MatrixCold,
+        other => {
+            eprintln!(
+                "xtask bench: invalid --pass `{other}` (expected fuse-bins|zero-link|both|matrix|matrix-cold)"
+            );
+            return 2;
+        }
+    };
+
     let cfg = BenchRunConfig {
         workspace_root: workspace_root.clone(),
         galv_exe,
+        pass_mode,
         top_override: args.top,
         all_crates: args.all,
         skip_preflight: args.skip_preflight,
@@ -180,9 +200,15 @@ fn run_bench(args: BenchArgs) -> i32 {
         Err(err) => eprintln!("[bench] warning: {err}"),
     }
 
-    let any_failed = results
-        .iter()
-        .any(|r| r.error.is_some() || r.compare.as_ref().is_none_or(|c| c.parity.is_mismatch()));
+    let any_failed = results.iter().any(|r| {
+        if r.error.is_some() {
+            return true;
+        }
+        if let Some(cmp) = &r.compare {
+            return cmp.parity.is_mismatch();
+        }
+        r.matrix.is_none()
+    });
     if any_failed { 1 } else { 0 }
 }
 

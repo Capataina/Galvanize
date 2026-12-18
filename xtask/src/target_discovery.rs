@@ -128,8 +128,12 @@ pub fn discover_bench_targets(
         }
 
         if !opts.skip_preflight
-            && let Err(reason) =
-                host_preflight_crate(repo_dir, &plan.package.name, opts, &preflight_target_dir)
+            && let Err(reason) = host_preflight_crate(
+                repo_dir,
+                &plan.package.cargo_pkg_spec(),
+                opts,
+                &preflight_target_dir,
+            )
         {
             skipped.push(SkippedCrate {
                 name: plan.package.name.clone(),

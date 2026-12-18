@@ -6,7 +6,7 @@ use std::process::Command;
 
 use galv_core::workspace_graph::{PackageInfo, TargetInfo};
 use galv_engine::{
-    EngineError, EngineOptions,
+    EngineError, EngineOptions, ZeroLinkEnv,
     artifact_cache::{
         CacheSlot, check_cache_hit_and_pin, commit_cache_slot, extract_extern_artifact_paths,
         sha256_hex,
@@ -14,7 +14,8 @@ use galv_engine::{
     cargo_exec::{CompiledBinary, cargo_base_cmd, compile_standalone_tests},
     linker_timer::{
         CapturedRustcInvocation, ENV_LINKER_LOG, ENV_REAL_LINKER, PROBE_PRINT_ARG, WrapperShims,
-        apply_linker_shim_env, inherited_clean_env, linker_env_var_name, parse_cargo_vv_rustc_line,
+        apply_linker_shim_env, apply_zero_link_env, inherited_clean_env, linker_env_var_name,
+        parse_cargo_vv_rustc_line,
     },
 };
 
@@ -64,6 +65,7 @@ pub fn build_fused_shard_binaries(
     host_triple: &str,
     shims: &WrapperShims,
     target_dir_override: Option<&Path>,
+    zero_link_env: Option<&ZeroLinkEnv>,
     notes: &mut Vec<String>,
 ) -> Result<ShardBuildResult, EngineError> {
     let pkg_slug = sanitize_slug(&pkg.name);
@@ -92,8 +94,13 @@ pub fn build_fused_shard_binaries(
         let mut merged_env = inherited_clean_env();
         merged_env.extend(captured.env.clone());
 
-        let fingerprint =
-            compute_shard_fingerprint(captured, &base_args, &synth.root_rs, &synth.source);
+        let fingerprint = compute_shard_fingerprint(
+            captured,
+            &base_args,
+            &synth.root_rs,
+            &synth.source,
+            zero_link_env,
+        );
         let slot = CacheSlot::for_shard(&cache_dir, &pkg_slug, shard_idx, &fingerprint);
         let exe_ext = env::consts::EXE_SUFFIX;
         let run_bin_path = bins_dir.join(format!("{pkg_slug}-s{shard_idx}-a{attempt}{exe_ext}"));
@@ -151,6 +158,7 @@ pub fn build_fused_shard_binaries(
             .envs(&merged_env)
             .env(ENV_LINKER_LOG, linker_log)
             .env(ENV_REAL_LINKER, real_linker);
+        apply_zero_link_env(&mut cmd, zero_link_env);
 
         let out = cmd.output()?;
         if out.status.success() {
@@ -263,12 +271,24 @@ fn compute_shard_fingerprint(
     base_args: &[String],
     ephemeral_root_rs: &Path,
     synth_source: &str,
+    zero_link_env: Option<&ZeroLinkEnv>,
 ) -> String {
     let root_str = ephemeral_root_rs.to_string_lossy();
     let mut buf = Vec::new();
     buf.extend_from_slice(captured.rustc.to_string_lossy().as_bytes());
     buf.push(0);
     buf.extend_from_slice(captured.cwd.to_string_lossy().as_bytes());
+    buf.push(0);
+    // Include effective zero-link policy so toggling `--zero-link` invalidates cached shards.
+    match zero_link_env {
+        Some(zl) => {
+            buf.extend_from_slice(b"zl=1:");
+            buf.extend_from_slice(zl.dep_bundles_dir.to_string_lossy().as_bytes());
+            buf.push(b':');
+            buf.extend_from_slice(zl.exclude_crates_csv.as_bytes());
+        }
+        None => buf.extend_from_slice(b"zl=0"),
+    }
     buf.push(0);
     for arg in base_args {
         // Normalize the run-owned shadow root path so identical shadow contents hit across runs.
@@ -319,7 +339,7 @@ fn capture_carrier_invocation(
 ) -> Result<CapturedRustcInvocation, EngineError> {
     let mut cmd = cargo_base_cmd(opts, "rustc", target_dir_override);
     cmd.arg("-p")
-        .arg(&pkg.name)
+        .arg(pkg.cargo_pkg_spec())
         .arg("--test")
         .arg(&carrier.name)
         .arg("-vv")

@@ -10,12 +10,14 @@ use galv_core::{
     galv_config::GalvConfig,
     pass_contract::{PassId, PassPlanSummary},
     progress_events::{NullProgressSink, ProgressEvent, ProgressSink},
-    run_metrics::{LinkerTimingRecord, ParityStatus, PhaseTimings, RunReport},
+    run_metrics::{
+        LinkerTimingRecord, ParityStatus, PhaseTimings, RunReport, ZeroLinkEvent, ZeroLinkSummary,
+    },
     workspace_graph::{PackageInfo, WorkspaceGraph},
 };
 
 use crate::{
-    EngineError, EngineOptions, EnginePass, RunOutcome,
+    EngineError, EngineOptions, EnginePass, RunOutcome, ZeroLinkEnv,
     artifact_cache::{extract_extern_artifact_paths, record_auto_isolated},
     cargo_exec::{
         BinaryExecOutcome, CompiledBinary, aggregate_binary_outcomes, apply_package_selection,
@@ -23,8 +25,9 @@ use crate::{
         parse_compiled_binaries, resolve_target_runner, run_doctests, target_features_satisfied,
     },
     linker_timer::{
-        CapturedRustcInvocation, WrapperShims, apply_linker_shim_env, captured_crate_name,
-        detect_host_triple, parse_all_cargo_vv_rustc_invocations, prepare_wrapper_shims,
+        CapturedRustcInvocation, WrapperShims, apply_linker_shim_env, apply_zero_link_env,
+        captured_crate_name, detect_host_triple, parse_all_cargo_vv_rustc_invocations,
+        prepare_wrapper_shims,
     },
 };
 
@@ -65,6 +68,8 @@ pub struct PipelineContext {
     pub plans: Vec<PassPlanSummary>,
     pub notes: Vec<String>,
     pub progress: Arc<dyn ProgressSink>,
+    /// Optional `--zero-link` linker environment configured by `ZeroLinkPass::prepare_build`.
+    pub zero_link_env: Option<ZeroLinkEnv>,
 }
 
 impl PipelineContext {
@@ -269,6 +274,7 @@ pub fn run_vanilla_baseline(
         },
         exit_code,
         notes: vec![],
+        zero_link: None,
     };
 
     Ok(RunOutcome {
@@ -311,6 +317,7 @@ pub fn run_pipeline_in_dir(
         plans: Vec::new(),
         notes: Vec::new(),
         progress,
+        zero_link_env: None,
     };
 
     ctx.progress.on_event(ProgressEvent::Stage {
@@ -357,6 +364,7 @@ pub fn run_pipeline_in_dir(
             &ctx.host_triple,
             Some(&ctx.linker_log),
         );
+        apply_zero_link_env(&mut cmd, ctx.zero_link_env.as_ref());
 
         let out = cmd.output()?;
         if !out.status.success() {
@@ -422,6 +430,7 @@ pub fn run_pipeline_in_dir(
                 &ctx.host_triple,
                 Some(&ctx.linker_log),
             );
+            apply_zero_link_env(&mut cmd, ctx.zero_link_env.as_ref());
 
             let out = cmd.output()?;
             if !out.status.success() {
@@ -651,8 +660,31 @@ pub fn run_pipeline_in_dir(
     // Re-read linker log after Stage 4 so any fail-closed standalone verification links are
     // honestly reflected in binaries_linked and bytes_written.
     let final_linker_records = LinkerTimingRecord::read_jsonl(&ctx.linker_log);
-    let (link_ms, bytes_written, binaries_linked) =
+    let (link_ms, mut bytes_written, binaries_linked) =
         LinkerTimingRecord::summarize(&final_linker_records);
+
+    let zero_link_summary = ctx.zero_link_env.as_ref().map(|zl| {
+        let events = ZeroLinkEvent::read_jsonl(&zl.log_path);
+        let summary = ZeroLinkSummary::from_events(&events);
+        // Account honestly for newly written dep-bundle `.dylib`/`.so` bytes on cold builds.
+        bytes_written = bytes_written
+            .saturating_add(summary.ext_bundle_bytes)
+            .saturating_add(summary.ws_bundle_bytes);
+        if summary.ext_bundles_built > 0 || summary.ws_bundles_built > 0 || summary.hot_links > 0 {
+            ctx.progress.on_event(ProgressEvent::PhaseSummary {
+                phase: "zero-link",
+                detail: format!(
+                    "{} hot link(s) (avg {}ms) · {} ext / {} ws bundle(s) built · {} fallback(s)",
+                    summary.hot_links,
+                    summary.avg_hot_link_ms(),
+                    summary.ext_bundles_built,
+                    summary.ws_bundles_built,
+                    summary.fallbacks,
+                ),
+            });
+        }
+        summary
+    });
 
     ctx.progress.on_event(ProgressEvent::PhaseSummary {
         phase: "galv",
@@ -684,12 +716,99 @@ pub fn run_pipeline_in_dir(
         },
         exit_code,
         notes: ctx.notes,
+        zero_link: zero_link_summary,
     };
 
     Ok(RunOutcome {
         report,
         failure_output,
     })
+}
+
+/// Runs `cargo build` or `cargo run` with active build/load passes (e.g. `--zero-link`),
+/// inheriting stdio for interactive UX and returning `(exit_code, wall_ms, link_ms, binaries_linked, zero_link)`.
+pub fn run_cargo_subcommand_with_passes(
+    subcommand: &str,
+    opts: &EngineOptions,
+    passes: &[&dyn EnginePass],
+    bin_name: Option<&str>,
+    passthrough_args: &[String],
+) -> Result<(i32, u64, u64, usize, Option<ZeroLinkSummary>), EngineError> {
+    let graph = WorkspaceGraph::load(&opts.cwd, opts.manifest_path.as_deref())?;
+    let config = GalvConfig::load_optional(&graph.workspace_root)?;
+    let selected_refs =
+        graph.selected_packages_with_exclude(&opts.packages, &opts.exclude, opts.all_workspace)?;
+    let selected: Vec<PackageInfo> = selected_refs.into_iter().cloned().collect();
+    let active_triple = match &opts.target {
+        Some(t) => t.clone(),
+        None => std::env::var("CARGO_BUILD_TARGET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(Ok)
+            .unwrap_or_else(detect_host_triple)?,
+    };
+    let shims = prepare_wrapper_shims(&opts.galv_exe, &graph)?;
+    let run_guard = RunDirGuard(make_run_dir(&graph.galv_dir(), subcommand)?);
+    let linker_log = run_guard.0.join("linker.jsonl");
+
+    let mut ctx = PipelineContext {
+        opts: opts.clone(),
+        graph,
+        config,
+        selected_packages: selected,
+        host_triple: active_triple.clone(),
+        shims: shims.clone(),
+        run_dir: run_guard.0.clone(),
+        linker_log: linker_log.clone(),
+        target_dir_override: None,
+        claimed_integration_tests: HashMap::new(),
+        carrier_targets: HashMap::new(),
+        captured_carriers: HashMap::new(),
+        already_built_integration_tests: HashSet::new(),
+        plans: Vec::new(),
+        notes: Vec::new(),
+        progress: Arc::new(NullProgressSink),
+        zero_link_env: None,
+    };
+
+    for pass in passes {
+        let _ = pass.prepare_build(&mut ctx)?;
+    }
+
+    let wall_start = Instant::now();
+    let mut cmd = cargo_base_cmd(opts, subcommand, None);
+    if !opts.packages.is_empty() {
+        for p in &opts.packages {
+            cmd.arg("-p").arg(p);
+        }
+    } else if opts.all_workspace && subcommand == "build" {
+        cmd.arg("--workspace");
+    }
+    if let Some(bin) = bin_name {
+        cmd.arg("--bin").arg(bin);
+    }
+    if !passthrough_args.is_empty() {
+        cmd.arg("--").args(passthrough_args);
+    }
+    apply_linker_shim_env(&mut cmd, &shims, &active_triple, Some(&linker_log));
+    apply_zero_link_env(&mut cmd, ctx.zero_link_env.as_ref());
+
+    let status = cmd.status()?;
+    let wall_ms = wall_start.elapsed().as_millis() as u64;
+    let records = LinkerTimingRecord::read_jsonl(&linker_log);
+    let (link_ms, _, bins_linked) = LinkerTimingRecord::summarize(&records);
+    let zl_summary = ctx.zero_link_env.as_ref().map(|zl| {
+        let events = ZeroLinkEvent::read_jsonl(&zl.log_path);
+        ZeroLinkSummary::from_events(&events)
+    });
+
+    Ok((
+        status.code().unwrap_or(1),
+        wall_ms,
+        link_ms,
+        bins_linked,
+        zl_summary,
+    ))
 }
 
 pub fn make_run_dir(galv_dir: &Path, label: &str) -> Result<PathBuf, EngineError> {

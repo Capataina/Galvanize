@@ -2,7 +2,9 @@ pub mod artifact_cache;
 pub mod cargo_exec;
 pub mod compare_bench;
 pub mod linker_timer;
+pub mod matrix_runner;
 pub mod pipeline_runner;
+pub mod zero_link_driver;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -94,6 +96,18 @@ pub struct EngineOptions {
     pub fuse_shards: FuseShardsMode,
     /// Disables reading/writing the 1-slot warm fused binary cache (`--no-cache` / `GALV_NO_CACHE=1`).
     pub no_cache: bool,
+    /// Optional soft LRU cache budget in MB for `--zero-link` dep bundles (`target/galv/dep-bundles/`).
+    pub zero_link_max_cache_mb: Option<u64>,
+}
+
+/// Environment payload injected into `galv-link-shim` when `--zero-link` is active.
+#[derive(Debug, Clone)]
+pub struct ZeroLinkEnv {
+    pub dep_bundles_dir: PathBuf,
+    pub log_path: PathBuf,
+    pub ws_crates_csv: String,
+    pub exclude_crates_csv: String,
+    pub max_cache_mb: u64,
 }
 
 #[derive(Debug, Clone)]

@@ -9,7 +9,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use galv_core::{run_metrics::LinkerTimingRecord, workspace_graph::WorkspaceGraph};
 use serde::{Deserialize, Serialize};
 
-use crate::EngineError;
+use crate::{
+    EngineError, ZeroLinkEnv,
+    zero_link_driver::{
+        ENV_ZERO_LINK_DIR, ENV_ZERO_LINK_EXCLUDE, ENV_ZERO_LINK_LOG, ENV_ZERO_LINK_MAX_CACHE_MB,
+        ENV_ZERO_LINK_WS_CRATES, expand_response_files, try_handle_zero_link,
+    },
+};
 
 pub const ENV_WRAPPER_MODE: &str = "GALV_WRAPPER_MODE";
 pub const ENV_LINKER_LOG: &str = "GALV_LINKER_LOG";
@@ -52,26 +58,39 @@ pub fn maybe_handle_wrapper_mode() -> Option<i32> {
 fn handle_linker_wrapper() -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
     let real_linker = env::var(ENV_REAL_LINKER).unwrap_or_else(|_| "cc".to_string());
-    let output_path = extract_linker_output_path(&args);
+    let output_path = extract_linker_output_path(&args).or_else(|| {
+        expand_response_files(&args)
+            .ok()
+            .and_then(|expanded| extract_linker_output_path(&expanded))
+    });
 
     let start_epoch_ms = unix_epoch_ms();
     let start = Instant::now();
-    let status = Command::new(&real_linker)
-        .args(&args)
-        .env_remove(ENV_WRAPPER_MODE)
-        .env_remove(ENV_LINKER_LOG)
-        .env_remove(ENV_REAL_LINKER)
-        .status();
+    let code =
+        if let Some(zl_code) = try_handle_zero_link(&real_linker, &args, output_path.as_deref()) {
+            zl_code
+        } else {
+            let status = Command::new(&real_linker)
+                .args(&args)
+                .env_remove(ENV_WRAPPER_MODE)
+                .env_remove(ENV_LINKER_LOG)
+                .env_remove(ENV_REAL_LINKER)
+                .env_remove(ENV_ZERO_LINK_DIR)
+                .env_remove(ENV_ZERO_LINK_LOG)
+                .env_remove(ENV_ZERO_LINK_WS_CRATES)
+                .env_remove(ENV_ZERO_LINK_EXCLUDE)
+                .env_remove(ENV_ZERO_LINK_MAX_CACHE_MB)
+                .status();
+            match status {
+                Ok(s) => s.code().unwrap_or(1),
+                Err(err) => {
+                    eprintln!("galv linker wrapper: failed to exec {real_linker}: {err}");
+                    return 1;
+                }
+            }
+        };
     let duration_ms = start.elapsed().as_millis() as u64;
     let end_epoch_ms = unix_epoch_ms().max(start_epoch_ms + duration_ms);
-
-    let code = match status {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(err) => {
-            eprintln!("galv linker wrapper: failed to exec {real_linker}: {err}");
-            return 1;
-        }
-    };
 
     if let Ok(log_path) = env::var(ENV_LINKER_LOG) {
         let output_bytes = output_path
@@ -162,6 +181,27 @@ pub fn apply_linker_shim_env(
     } else {
         cmd.env_remove(ENV_LINKER_LOG);
     }
+    clear_zero_link_env(cmd);
+}
+
+pub fn apply_zero_link_env(cmd: &mut Command, zl: Option<&ZeroLinkEnv>) {
+    if let Some(cfg) = zl {
+        cmd.env(ENV_ZERO_LINK_DIR, &cfg.dep_bundles_dir)
+            .env(ENV_ZERO_LINK_LOG, &cfg.log_path)
+            .env(ENV_ZERO_LINK_WS_CRATES, &cfg.ws_crates_csv)
+            .env(ENV_ZERO_LINK_EXCLUDE, &cfg.exclude_crates_csv)
+            .env(ENV_ZERO_LINK_MAX_CACHE_MB, cfg.max_cache_mb.to_string());
+    } else {
+        clear_zero_link_env(cmd);
+    }
+}
+
+pub fn clear_zero_link_env(cmd: &mut Command) {
+    cmd.env_remove(ENV_ZERO_LINK_DIR)
+        .env_remove(ENV_ZERO_LINK_LOG)
+        .env_remove(ENV_ZERO_LINK_WS_CRATES)
+        .env_remove(ENV_ZERO_LINK_EXCLUDE)
+        .env_remove(ENV_ZERO_LINK_MAX_CACHE_MB);
 }
 
 pub fn linker_env_var_name(triple: &str) -> String {

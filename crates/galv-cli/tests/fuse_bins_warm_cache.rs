@@ -111,10 +111,11 @@ fn warm_cache_reuses_fused_binary_and_invalidates_on_include_str_edit() {
         "expected rebuild after include_str! edit"
     );
 
-    // 3b. Edit linked workspace `src/lib.rs` (same `.rlib` path rebuilt by Cargo) -> MUST invalidate!
+    // 3b. Edit linked workspace `src/lib.rs` (changing length + content so Cargo always rebuilds
+    //     the `.rlib` at the same path) -> MUST invalidate warm cache!
     fs::write(
         fixture.path().join("src/lib.rs"),
-        "pub fn double(x: i32) -> i32 { x * 3 }\n",
+        "pub fn double(x: i32) -> i32 { x * 3 + 100 }\n",
     )
     .unwrap();
     let lib_edited = common::run_galv(

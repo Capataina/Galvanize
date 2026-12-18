@@ -2,8 +2,8 @@ use std::env;
 use std::io::IsTerminal;
 
 use galv_core::{
-    pass_contract::PassPlanSummary,
-    run_metrics::{CompareReport, ParityStatus, RunReport},
+    pass_contract::{PassId, PassPlanSummary},
+    run_metrics::{CompareReport, ParityStatus, RunReport, ZeroLinkSummary},
 };
 
 use crate::phase_bar::{
@@ -127,7 +127,7 @@ pub fn render_run_report(report: &RunReport, opts: RenderOptions) -> String {
         ))
     ));
 
-    append_plans_section(&mut lines, &report.plans, &p);
+    append_plans_section(&mut lines, &report.plans, report.zero_link.as_ref(), &p);
     append_notes(&mut lines, &report.notes, &p);
 
     lines.join("\n")
@@ -254,8 +254,13 @@ pub fn render_compare_report(report: &CompareReport, opts: RenderOptions) -> Str
         &p,
     ));
 
-    // 4. Plain-English Fusion / Pass Plan Summary
-    append_plans_section(&mut lines, &report.accelerated.plans, &p);
+    // 4. Plain-English Fusion / Zero-Link / Pass Plan Summary
+    append_plans_section(
+        &mut lines,
+        &report.accelerated.plans,
+        report.accelerated.zero_link.as_ref(),
+        &p,
+    );
     append_notes(&mut lines, &report.accelerated.notes, &p);
 
     lines.join("\n")
@@ -297,20 +302,35 @@ fn format_table_row(
     )
 }
 
-fn append_plans_section(lines: &mut Vec<String>, plans: &[PassPlanSummary], p: &Palette) {
-    if plans.is_empty() {
+fn append_plans_section(
+    lines: &mut Vec<String>,
+    plans: &[PassPlanSummary],
+    zero_link: Option<&ZeroLinkSummary>,
+    p: &Palette,
+) {
+    if plans.is_empty() && zero_link.is_none() {
         return;
     }
 
     lines.push(String::new());
+    let mut rendered_zl = false;
     for plan in plans {
+        if plan.pass == PassId::ZeroLink
+            && let Some(zl) = zero_link
+            && (zl.hot_links > 0 || zl.fallbacks > 0)
+        {
+            append_zero_link_lines(lines, zl, p);
+            rendered_zl = true;
+            continue;
+        }
         let heading = match plan.pass {
-            galv_core::pass_contract::PassId::FuseBins => "Fusion",
+            PassId::FuseBins => "Fusion",
+            PassId::ZeroLink => "Zero-Link",
             other => other.slug(),
         };
         lines.push(format!(
             "{}  {}",
-            p.bold(&format!("{:<8}", heading)),
+            p.bold(&format!("{:<9}", heading)),
             plan.headline
         ));
 
@@ -319,7 +339,7 @@ fn append_plans_section(lines: &mut Vec<String>, plans: &[PassPlanSummary], p: &
             let is_last = idx + 1 == shown && plan.isolated.len() <= shown;
             let branch = if is_last { "└" } else { "├" };
             lines.push(format!(
-                "          {} {}  {}",
+                "           {} {}  {}",
                 p.dim(branch),
                 item.target,
                 p.dim(&format!("({})", item.reason))
@@ -327,7 +347,7 @@ fn append_plans_section(lines: &mut Vec<String>, plans: &[PassPlanSummary], p: &
         }
         if plan.isolated.len() > shown {
             lines.push(format!(
-                "          {} {}",
+                "           {} {}",
                 p.dim("└"),
                 p.dim(&format!(
                     "+{} more kept standalone",
@@ -336,6 +356,74 @@ fn append_plans_section(lines: &mut Vec<String>, plans: &[PassPlanSummary], p: &
             ));
         }
     }
+
+    if !rendered_zl
+        && let Some(zl) = zero_link
+        && (zl.hot_links > 0 || zl.fallbacks > 0)
+    {
+        append_zero_link_lines(lines, zl, p);
+    }
+}
+
+fn append_zero_link_lines(lines: &mut Vec<String>, zl: &ZeroLinkSummary, p: &Palette) {
+    let total_built = zl.ext_bundles_built + zl.ws_bundles_built;
+    let headline = if total_built > 0 {
+        let mut parts = Vec::new();
+        if zl.ext_bundles_built > 0 {
+            parts.push(format!(
+                "{} ext {} in {}",
+                zl.ext_bundles_built,
+                format_bytes(zl.ext_bundle_bytes),
+                format_duration_ms(zl.ext_bundle_build_ms)
+            ));
+        }
+        if zl.ws_bundles_built > 0 {
+            parts.push(format!(
+                "{} ws {} in {}",
+                zl.ws_bundles_built,
+                format_bytes(zl.ws_bundle_bytes),
+                format_duration_ms(zl.ws_bundle_build_ms)
+            ));
+        }
+        format!(
+            "{total_built} bundle{} built ({})",
+            if total_built == 1 { "" } else { "s" },
+            parts.join(" · ")
+        )
+    } else {
+        format!(
+            "0 bundles built · 100% cache hit ({} ext / {} ws hits)",
+            zl.ext_cache_hits, zl.ws_cache_hits
+        )
+    };
+    lines.push(format!(
+        "{}  {}",
+        p.bold(&format!("{:<9}", "Zero-Link")),
+        headline
+    ));
+
+    let fb_text = if zl.fallbacks == 0 {
+        "0 static fallbacks".to_string()
+    } else {
+        format!(
+            "{} static fallback{} ({})",
+            zl.fallbacks,
+            if zl.fallbacks == 1 { "" } else { "s" },
+            zl.fallback_reasons.join("; ")
+        )
+    };
+    lines.push(format!(
+        "           {} {}",
+        p.dim("└"),
+        p.dim(&format!(
+            "{} hot link{} (avg {} · {} ext / {} ws hits) · {fb_text}",
+            zl.hot_links,
+            if zl.hot_links == 1 { "" } else { "s" },
+            format_duration_ms(zl.avg_hot_link_ms()),
+            zl.ext_cache_hits,
+            zl.ws_cache_hits
+        ))
+    ));
 }
 
 fn append_notes(lines: &mut Vec<String>, notes: &[String], p: &Palette) {
@@ -392,6 +480,7 @@ mod tests {
             parity: ParityStatus::ObservedOnly { actual: 43 },
             exit_code: 0,
             notes: vec![],
+            zero_link: None,
         };
         let acc = RunReport {
             workspace_name: "demo".into(),
@@ -416,6 +505,7 @@ mod tests {
             },
             exit_code: 0,
             notes: vec![],
+            zero_link: None,
         };
         let cmp = CompareReport {
             workspace_name: "demo".into(),

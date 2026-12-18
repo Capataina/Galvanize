@@ -264,6 +264,118 @@ impl ParityStatus {
     }
 }
 
+/// One linker event recorded by `--zero-link`'s `galv-link-shim` driver (`zero_link.jsonl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ZeroLinkEvent {
+    HotLink {
+        ext_bundle_built: bool,
+        ext_bundle_ms: u64,
+        ext_bundle_bytes: u64,
+        ext_rlib_count: usize,
+        ws_bundle_built: bool,
+        ws_bundle_ms: u64,
+        ws_bundle_bytes: u64,
+        ws_rlib_count: usize,
+        hot_link_ms: u64,
+        output_bytes: u64,
+    },
+    PassThrough {
+        reason: String,
+    },
+    Fallback {
+        reason: String,
+    },
+}
+
+impl ZeroLinkEvent {
+    pub fn read_jsonl(path: &Path) -> Vec<Self> {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Self>(line).ok())
+            .collect()
+    }
+}
+
+/// Aggregated `--zero-link` telemetry attached to a `RunReport` for terminal & JSON receipts.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZeroLinkSummary {
+    pub ext_bundles_built: usize,
+    pub ext_bundle_build_ms: u64,
+    pub ext_bundle_bytes: u64,
+    pub ws_bundles_built: usize,
+    pub ws_bundle_build_ms: u64,
+    pub ws_bundle_bytes: u64,
+    pub hot_links: usize,
+    pub hot_link_total_ms: u64,
+    pub ext_cache_hits: usize,
+    pub ws_cache_hits: usize,
+    pub pass_throughs: usize,
+    pub fallbacks: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_reasons: Vec<String>,
+}
+
+impl ZeroLinkSummary {
+    pub fn from_events(events: &[ZeroLinkEvent]) -> Self {
+        let mut s = Self::default();
+        for ev in events {
+            match ev {
+                ZeroLinkEvent::HotLink {
+                    ext_bundle_built,
+                    ext_bundle_ms,
+                    ext_bundle_bytes,
+                    ws_bundle_built,
+                    ws_bundle_ms,
+                    ws_bundle_bytes,
+                    ws_rlib_count,
+                    hot_link_ms,
+                    ..
+                } => {
+                    s.hot_links += 1;
+                    s.hot_link_total_ms += *hot_link_ms;
+                    if *ext_bundle_built {
+                        s.ext_bundles_built += 1;
+                        s.ext_bundle_build_ms += *ext_bundle_ms;
+                        s.ext_bundle_bytes += *ext_bundle_bytes;
+                    } else {
+                        s.ext_cache_hits += 1;
+                    }
+                    if *ws_rlib_count > 0 {
+                        if *ws_bundle_built {
+                            s.ws_bundles_built += 1;
+                            s.ws_bundle_build_ms += *ws_bundle_ms;
+                            s.ws_bundle_bytes += *ws_bundle_bytes;
+                        } else {
+                            s.ws_cache_hits += 1;
+                        }
+                    }
+                }
+                ZeroLinkEvent::PassThrough { .. } => {
+                    s.pass_throughs += 1;
+                }
+                ZeroLinkEvent::Fallback { reason } => {
+                    s.fallbacks += 1;
+                    if !s.fallback_reasons.contains(reason) && s.fallback_reasons.len() < 8 {
+                        s.fallback_reasons.push(reason.clone());
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    pub fn avg_hot_link_ms(&self) -> u64 {
+        if self.hot_links == 0 {
+            0
+        } else {
+            self.hot_link_total_ms / self.hot_links as u64
+        }
+    }
+}
+
 /// Result of a single `galv test` (or baseline `cargo test`) invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunReport {
@@ -277,6 +389,8 @@ pub struct RunReport {
     pub parity: ParityStatus,
     pub exit_code: i32,
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_link: Option<ZeroLinkSummary>,
 }
 
 /// Side-by-side comparison of vanilla `cargo test` vs. accelerated `galv test`.
@@ -324,6 +438,51 @@ impl CompareReport {
     }
 }
 
+/// Verification status of one cell in a `galv matrix` combinatorial run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatrixCellStatus {
+    Reference,
+    Passed,
+    ParityMismatch,
+    Error,
+}
+
+/// One tested pass combination inside a `galv matrix` report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixCell {
+    pub label: String,
+    pub passes: Vec<PassId>,
+    pub timings: PhaseTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_wall_ms: Option<u64>,
+    pub counts: TestCounts,
+    pub parity: ParityStatus,
+    pub status: MatrixCellStatus,
+    pub wall_speedup: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_speedup: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_link: Option<ZeroLinkSummary>,
+}
+
+/// Complete combinatorial pass-matrix evaluation (`baseline` + all compatible `2^N - 1` subsets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatrixReport {
+    pub workspace_name: String,
+    pub baseline_wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_edit_ms: Option<u64>,
+    pub total_tests: usize,
+    pub cells: Vec<MatrixCell>,
+    /// Label of the fastest 100% parity-verified combination (may be `"baseline"` if no pass wins).
+    pub winner_label: String,
+    pub winner_passes: Vec<PassId>,
+    pub saved_to_config: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +528,7 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             parity: ParityStatus::ObservedOnly { actual: 40 },
             exit_code: 0,
             notes: vec![],
+            zero_link: None,
         };
         let acc = RunReport {
             timings: PhaseTimings::from_phases(6_500, 1_500, 3_000, 9_500, 100_000, 1),

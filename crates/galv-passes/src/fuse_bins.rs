@@ -280,6 +280,7 @@ impl EnginePass for FuseBinsPass {
         let host_triple = &ctx.host_triple;
         let shims = &ctx.shims;
         let target_dir_override = ctx.target_dir_override.as_deref();
+        let zero_link_env = ctx.zero_link_env.as_ref();
         let claimed_map = &ctx.claimed_integration_tests;
         let carrier_targets = &ctx.carrier_targets;
         let captured_carriers = &ctx.captured_carriers;
@@ -488,6 +489,7 @@ impl EnginePass for FuseBinsPass {
                                             host_triple,
                                             shims,
                                             target_dir_override,
+                                            zero_link_env,
                                             &mut shard_notes,
                                         )?;
                                         Ok((res, shard_notes))
