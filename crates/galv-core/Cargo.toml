@@ -2,7 +2,14 @@
 name = "galv-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+description = "Core pass contracts, workspace graph, and telemetry types for Galvanize (galv)"
+keywords = ["cargo", "testing", "build", "acceleration", "galvanize"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
 
 [dependencies]
 serde.workspace = true

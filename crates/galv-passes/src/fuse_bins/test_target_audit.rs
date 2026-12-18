@@ -24,8 +24,9 @@ const CRATE_ONLY_INNER_ATTRS: &[&str] = &[
     "proc_macro",
 ];
 
-/// Item attributes that affect global symbols, allocators, or crate-root macro namespaces
-/// and therefore collide when multiple integration test files share one binary.
+/// Item attributes that affect global symbols, allocators, process constructors,
+/// process-exclusive serial locks, or crate-root macro namespaces and therefore collide
+/// when multiple integration test files share one binary.
 const GLOBAL_COLLISION_ATTRS: &[&str] = &[
     "global_allocator",
     "panic_handler",
@@ -33,11 +34,26 @@ const GLOBAL_COLLISION_ATTRS: &[&str] = &[
     "export_name",
     "link_section",
     "macro_export",
+    "ctor",
+    "dtor",
+    "serial",
 ];
 
-/// Function names whose invocation mutates process-wide state (`env` / `cwd`), which is
-/// unsafe to run concurrently inside a single fused binary alongside sibling test files.
-const PROCESS_GLOBAL_MUTATORS: &[&str] = &["set_var", "remove_var", "set_current_dir"];
+/// Function names whose invocation mutates or depends on process-wide state (`env`, `cwd`,
+/// `current_exe` child self-spawning, panic hooks, global loggers/subscribers), which is
+/// unsafe to share inside a single fused binary alongside sibling test files.
+const PROCESS_GLOBAL_MUTATORS: &[&str] = &[
+    "set_var",
+    "remove_var",
+    "set_current_dir",
+    "current_exe",
+    "set_hook",
+    "take_hook",
+    "update_hook",
+    "set_global_default",
+    "set_boxed_logger",
+    "set_logger",
+];
 
 #[derive(Debug, Clone)]
 pub struct IsolatedTestTarget {
@@ -66,12 +82,33 @@ impl PackageFusePlan {
 /// Inspects metadata and ASTs of every `tests/*.rs` target in `pkg` and partitions them
 /// into `fusable` vs. `isolated` (fail-closed on any incompatibility or parse error).
 pub fn audit_package_tests(pkg: &PackageInfo, exclude_list: &[String]) -> PackageFusePlan {
+    audit_package_tests_with_features(pkg, exclude_list, false, false, &[])
+}
+
+/// Feature-aware variant of [`audit_package_tests`]: allows targets with `required-features`
+/// to join the fused binary whenever `all_features` is active or every required feature is
+/// satisfied by Cargo's resolved feature set (including `default` and transitive features).
+pub fn audit_package_tests_with_features(
+    pkg: &PackageInfo,
+    exclude_list: &[String],
+    all_features: bool,
+    no_default_features: bool,
+    enabled_features: &[String],
+) -> PackageFusePlan {
     let mut fusable = Vec::new();
     let mut isolated = Vec::new();
     let non_harness = pkg.non_harness_test_names();
 
     for target in pkg.integration_tests() {
-        match audit_single_target(pkg, target, exclude_list, &non_harness) {
+        match audit_single_target(
+            pkg,
+            target,
+            exclude_list,
+            &non_harness,
+            all_features,
+            no_default_features,
+            enabled_features,
+        ) {
             Ok(()) => fusable.push(target.clone()),
             Err(reason) => isolated.push(IsolatedTestTarget {
                 target: target.clone(),
@@ -96,6 +133,9 @@ fn audit_single_target(
     target: &TargetInfo,
     exclude_list: &[String],
     non_harness: &HashSet<String>,
+    all_features: bool,
+    no_default_features: bool,
+    enabled_features: &[String],
 ) -> Result<(), String> {
     if exclude_list.iter().any(|ex| ex == &target.name) {
         return Err("excluded in galv.toml".to_string());
@@ -105,7 +145,7 @@ fn audit_single_target(
         return Err("custom test harness".to_string());
     }
 
-    if !target.required_features.is_empty() {
+    if !pkg.target_features_satisfied(target, all_features, no_default_features, enabled_features) {
         return Err(format!(
             "requires feature {}",
             target.required_features.join(", ")
@@ -170,12 +210,18 @@ fn audit_source_file(
         return Err(reason);
     }
 
-    // Recursively inspect sibling helper modules (e.g. `mod common;`) so a `crate::`
-    // path or process-global mutation hidden inside a helper doesn't break fusion.
+    // Recursively inspect sibling helper modules (both `mod common;` and `#[path = "..."] mod x;`)
+    // so a `crate::` path or process-global mutation hidden inside a helper never breaks fusion.
     if let Some(parent_dir) = path.parent() {
         for submod_name in visitor.external_mods {
             if let Some(submod_path) = resolve_external_mod(parent_dir, &submod_name) {
                 audit_source_file(&submod_path, false, visited)?;
+            }
+        }
+        for rel_path in visitor.external_path_mods {
+            let candidate = parent_dir.join(&rel_path);
+            if candidate.is_file() {
+                audit_source_file(&candidate, false, visited)?;
             }
         }
     }
@@ -206,6 +252,7 @@ fn attr_root_ident(attr: &Attribute) -> Option<String> {
 struct CompatibilityVisitor {
     incompatibility: Option<String>,
     external_mods: Vec<String>,
+    external_path_mods: Vec<String>,
 }
 
 impl CompatibilityVisitor {
@@ -217,9 +264,7 @@ impl CompatibilityVisitor {
 
     fn check_attrs(&mut self, attrs: &[Attribute]) {
         for attr in attrs {
-            if let Some(ident) = attr_root_ident(attr)
-                && GLOBAL_COLLISION_ATTRS.contains(&ident.as_str())
-            {
+            if let Some(ident) = attr_collision_ident(attr) {
                 self.reject(format_collision_attr_reason(&ident));
                 return;
             }
@@ -227,12 +272,45 @@ impl CompatibilityVisitor {
     }
 }
 
+fn attr_collision_ident(attr: &Attribute) -> Option<String> {
+    let first = attr.path().segments.first().map(|s| s.ident.to_string());
+    if let Some(ref f) = first
+        && GLOBAL_COLLISION_ATTRS.contains(&f.as_str())
+    {
+        return first;
+    }
+    let last = attr.path().segments.last().map(|s| s.ident.to_string());
+    if let Some(ref l) = last
+        && GLOBAL_COLLISION_ATTRS.contains(&l.as_str())
+    {
+        return last;
+    }
+    None
+}
+
 fn format_collision_attr_reason(ident: &str) -> String {
     match ident {
         "global_allocator" => "sets global allocator".to_string(),
         "panic_handler" => "sets panic handler".to_string(),
+        "ctor" | "dtor" => format!("uses process #[{ident}]"),
+        "serial" => "requires #[serial] isolation".to_string(),
         other => format!("uses #[{other}]"),
     }
+}
+
+fn extract_path_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr_root_ident(attr).as_deref() != Some("path") {
+            continue;
+        }
+        if let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(expr_lit) = &nv.value
+            && let syn::Lit::Str(lit_str) = &expr_lit.lit
+        {
+            return Some(lit_str.value());
+        }
+    }
+    None
 }
 
 impl<'ast> Visit<'ast> for CompatibilityVisitor {
@@ -240,9 +318,7 @@ impl<'ast> Visit<'ast> for CompatibilityVisitor {
         if self.incompatibility.is_some() {
             return;
         }
-        if let Some(ident) = attr_root_ident(attr)
-            && GLOBAL_COLLISION_ATTRS.contains(&ident.as_str())
-        {
+        if let Some(ident) = attr_collision_ident(attr) {
             self.reject(format_collision_attr_reason(&ident));
             return;
         }
@@ -255,11 +331,9 @@ impl<'ast> Visit<'ast> for CompatibilityVisitor {
         }
         self.check_attrs(&item_mod.attrs);
         if item_mod.content.is_none() {
-            let has_path_attr = item_mod
-                .attrs
-                .iter()
-                .any(|a| attr_root_ident(a).as_deref() == Some("path"));
-            if !has_path_attr {
+            if let Some(rel_path) = extract_path_attr(&item_mod.attrs) {
+                self.external_path_mods.push(rel_path);
+            } else {
                 self.external_mods.push(item_mod.ident.to_string());
             }
         }
@@ -292,13 +366,15 @@ impl<'ast> Visit<'ast> for CompatibilityVisitor {
         if let Some(last) = path.segments.last() {
             let name = last.ident.to_string();
             if PROCESS_GLOBAL_MUTATORS.contains(&name.as_str()) {
-                let is_env_or_fs_like = path.segments.len() == 1
-                    || path
-                        .segments
-                        .iter()
-                        .any(|s| matches!(s.ident.to_string().as_str(), "env" | "std"));
-                if is_env_or_fs_like {
-                    self.reject(format!("mutates process env/cwd ({name})"));
+                let is_global_api = path.segments.len() == 1
+                    || path.segments.iter().any(|s| {
+                        matches!(
+                            s.ident.to_string().as_str(),
+                            "env" | "std" | "panic" | "log" | "tracing" | "subscriber"
+                        )
+                    });
+                if is_global_api {
+                    self.reject(format!("uses process-global API ({name})"));
                     return;
                 }
             }
@@ -319,6 +395,7 @@ mod tests {
             manifest_path: dir.join("Cargo.toml"),
             edition: "2024".into(),
             targets,
+            features: Default::default(),
         }
     }
 
@@ -413,5 +490,113 @@ mod tests {
         assert!(isolated_map["crate_path"].contains("crate::"));
         assert!(isolated_map["env_mut"].contains("set_var"));
         assert_eq!(isolated_map["custom"], "custom test harness");
+    }
+
+    #[test]
+    fn required_features_fuse_when_satisfied_by_flags() {
+        let tmp = TempDir::new().unwrap();
+        let tests_dir = tmp.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+        let a = tests_dir.join("feat_a.rs");
+        let b = tests_dir.join("feat_b.rs");
+        fs::write(&a, "#[test] fn a() {}\n").unwrap();
+        fs::write(&b, "#[test] fn b() {}\n").unwrap();
+
+        let mut ta = test_target("feat_a", a, true);
+        ta.required_features = vec!["full".into()];
+        let mut tb = test_target("feat_b", b, true);
+        tb.required_features = vec!["full".into()];
+        let pkg = make_pkg(tmp.path(), vec![ta, tb]);
+
+        let default_plan = audit_package_tests(&pkg, &[]);
+        assert_eq!(default_plan.fusable.len(), 0);
+        assert_eq!(default_plan.isolated.len(), 2);
+
+        let all_feat_plan = audit_package_tests_with_features(&pkg, &[], true, false, &[]);
+        assert_eq!(all_feat_plan.fusable.len(), 2);
+
+        let explicit_plan =
+            audit_package_tests_with_features(&pkg, &[], false, false, &["full,rt".into()]);
+        assert_eq!(explicit_plan.fusable.len(), 2);
+
+        // Default and transitive feature resolution (e.g. `default = ["bundle"]`, `bundle = ["full"]`).
+        let mut pkg_default = pkg.clone();
+        pkg_default
+            .features
+            .insert("default".into(), vec!["bundle".into()]);
+        pkg_default
+            .features
+            .insert("bundle".into(), vec!["full".into()]);
+        let via_default = audit_package_tests_with_features(&pkg_default, &[], false, false, &[]);
+        assert_eq!(via_default.fusable.len(), 2);
+        let no_default = audit_package_tests_with_features(&pkg_default, &[], false, true, &[]);
+        assert_eq!(no_default.fusable.len(), 0);
+    }
+
+    #[test]
+    fn follows_path_attributed_helper_modules_for_crate_imports() {
+        let tmp = TempDir::new().unwrap();
+        let tests_dir = tmp.path().join("tests");
+        fs::create_dir_all(tests_dir.join("common")).unwrap();
+        fs::create_dir_all(tests_dir.join("tensor")).unwrap();
+        fs::write(
+            tests_dir.join("tensor/extract.rs"),
+            "use crate::TestTensor;\n#[test] fn t() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("common/mod.rs"),
+            "#[path = \"../tensor/extract.rs\"]\nmod extract;\n",
+        )
+        .unwrap();
+        let entry = tests_dir.join("autodiff.rs");
+        fs::write(&entry, "mod common;\n").unwrap();
+
+        let pkg = make_pkg(tmp.path(), vec![test_target("autodiff", entry, true)]);
+        let plan = audit_package_tests(&pkg, &[]);
+        assert!(plan.fusable.is_empty());
+        assert_eq!(plan.isolated.len(), 1);
+        assert!(plan.isolated[0].reason.contains("crate::"));
+    }
+
+    #[test]
+    fn isolates_ctor_serial_current_exe_and_panic_hooks() {
+        let tmp = TempDir::new().unwrap();
+        let tests_dir = tmp.path().join("tests");
+        fs::create_dir_all(&tests_dir).unwrap();
+
+        let ctor_f = tests_dir.join("ctor_t.rs");
+        fs::write(&ctor_f, "#[ctor::ctor]\nfn init() {}\n#[test] fn a() {}\n").unwrap();
+
+        let serial_f = tests_dir.join("serial_t.rs");
+        fs::write(&serial_f, "#[serial_test::serial]\n#[test] fn b() {}\n").unwrap();
+
+        let self_spawn_f = tests_dir.join("spawn_t.rs");
+        fs::write(
+            &self_spawn_f,
+            "#[test] fn c() { let _ = std::env::current_exe(); }\n",
+        )
+        .unwrap();
+
+        let hook_f = tests_dir.join("hook_t.rs");
+        fs::write(
+            &hook_f,
+            "#[test] fn d() { let _ = std::panic::take_hook(); }\n",
+        )
+        .unwrap();
+
+        let pkg = make_pkg(
+            tmp.path(),
+            vec![
+                test_target("ctor_t", ctor_f, true),
+                test_target("serial_t", serial_f, true),
+                test_target("spawn_t", self_spawn_f, true),
+                test_target("hook_t", hook_f, true),
+            ],
+        );
+
+        let plan = audit_package_tests(&pkg, &[]);
+        assert!(plan.fusable.is_empty());
+        assert_eq!(plan.isolated.len(), 4);
     }
 }

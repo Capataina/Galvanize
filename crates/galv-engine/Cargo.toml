@@ -2,10 +2,21 @@
 name = "galv-engine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+description = "Shared Cargo pipeline runner, linker timing shims, and comparison engine for Galvanize (galv)"
+keywords = ["cargo", "testing", "build", "linker", "galvanize"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
 
 [dependencies]
 galv-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

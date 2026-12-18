@@ -7,6 +7,10 @@ use std::process::Command;
 use galv_core::workspace_graph::{PackageInfo, TargetInfo};
 use galv_engine::{
     EngineError, EngineOptions,
+    artifact_cache::{
+        CacheSlot, check_cache_hit_and_pin, commit_cache_slot, extract_extern_artifact_paths,
+        sha256_hex,
+    },
     cargo_exec::{CompiledBinary, cargo_base_cmd, compile_standalone_tests},
     linker_timer::{
         CapturedRustcInvocation, ENV_LINKER_LOG, ENV_REAL_LINKER, PROBE_PRINT_ARG, WrapperShims,
@@ -14,15 +18,46 @@ use galv_engine::{
     },
 };
 
-use super::{
-    shadow_harness_gen::{sanitize_slug, synthesise_fused_root},
-    test_target_audit::{IsolatedTestTarget, PackageFusePlan},
-};
+use super::shadow_harness_gen::{sanitize_slug, synthesise_fused_shard};
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_fused_package_binaries(
+pub struct ShardBuildResult {
+    pub binaries: Vec<CompiledBinary>,
+    pub isolated_targets: Vec<TargetInfo>,
+    pub cache_hit: bool,
+}
+
+/// Captures exact `rustc` invocation for `carrier` once per package (either reusing
+/// Stage 2's unified multi-package capture or running a zero-link `-vv -- --print=crate-name`
+/// probe for single-package runs).
+pub fn resolve_carrier_invocation(
     opts: &EngineOptions,
-    plan: &mut PackageFusePlan,
+    pkg: &PackageInfo,
+    carrier: &TargetInfo,
+    pre_captured: Option<&CapturedRustcInvocation>,
+    host_triple: &str,
+    shims: &WrapperShims,
+    target_dir_override: Option<&Path>,
+) -> Result<CapturedRustcInvocation, EngineError> {
+    if let Some(cap) = pre_captured {
+        return Ok(cap.clone());
+    }
+    capture_carrier_invocation(opts, pkg, carrier, host_triple, shims, target_dir_override)
+}
+
+/// Compiles one fused shard (with per-shard `-C incremental` and 1-slot `--emit=dep-info`
+/// warm cache under `<effective_galv_dir>/cache/`), failing closed via targeted isolation
+/// if a specific test file triggers a compile conflict.
+#[allow(clippy::too_many_arguments)]
+pub fn build_fused_shard_binaries(
+    opts: &EngineOptions,
+    all_selected: &[&PackageInfo],
+    pkg: &PackageInfo,
+    shard_targets: &mut Vec<TargetInfo>,
+    shard_idx: usize,
+    total_shards: usize,
+    carrier: &TargetInfo,
+    captured: &CapturedRustcInvocation,
+    effective_galv_dir: &Path,
     run_dir: &Path,
     bins_dir: &Path,
     linker_log: &Path,
@@ -30,41 +65,87 @@ pub fn build_fused_package_binaries(
     shims: &WrapperShims,
     target_dir_override: Option<&Path>,
     notes: &mut Vec<String>,
-) -> Result<Vec<CompiledBinary>, EngineError> {
-    let pkg = &plan.package;
-    let carrier = plan.fusable[0].clone();
-
-    let captured =
-        capture_carrier_invocation(opts, pkg, &carrier, host_triple, shims, target_dir_override)?;
+) -> Result<ShardBuildResult, EngineError> {
+    let pkg_slug = sanitize_slug(&pkg.name);
+    let cache_dir = effective_galv_dir.join("cache");
+    let inc_dir = effective_galv_dir
+        .join("inc")
+        .join(format!("{pkg_slug}-s{shard_idx}"));
 
     let mut result_bins = Vec::new();
+    let mut isolated_targets = Vec::new();
     let mut attempt = 0usize;
 
     loop {
         attempt += 1;
-        let synth = synthesise_fused_root(run_dir, &pkg.name, &plan.fusable)?;
-        let fused_bin_path = bins_dir.join(format!("{}_fused", sanitize_slug(&pkg.name)));
-        let _ = fs::remove_file(&fused_bin_path);
-
-        let (rewritten, captured_linker) = rewrite_rustc_args(
-            &captured,
+        // Generate shadow root inside this run's private `run_dir` so concurrent overlapping
+        // `galv` processes never clobber each other's generated source while `rustc` reads it.
+        let synth = synthesise_fused_shard(run_dir, &pkg.name, Some(shard_idx), shard_targets)?;
+        let (base_args, captured_linker) = rewrite_rustc_base_args(
+            captured,
             &carrier.src_path,
             &synth.root_rs,
-            &fused_bin_path,
             &pkg.name,
-            &shims.linker_shim,
+            shard_idx,
         );
+
+        let mut merged_env = inherited_clean_env();
+        merged_env.extend(captured.env.clone());
+
+        let fingerprint =
+            compute_shard_fingerprint(captured, &base_args, &synth.root_rs, &synth.source);
+        let slot = CacheSlot::for_shard(&cache_dir, &pkg_slug, shard_idx, &fingerprint);
+        let exe_ext = env::consts::EXE_SUFFIX;
+        let run_bin_path = bins_dir.join(format!("{pkg_slug}-s{shard_idx}-a{attempt}{exe_ext}"));
+        let tmp_dep_path = bins_dir.join(format!("{pkg_slug}-s{shard_idx}-a{attempt}.d"));
+
+        if !opts.no_cache
+            && let Some(meta) =
+                check_cache_hit_and_pin(&slot, &fingerprint, &merged_env, &run_bin_path)
+        {
+            result_bins.push(CompiledBinary {
+                package_name: pkg.name.clone(),
+                target_name: meta.target_name,
+                executable: run_bin_path,
+                manifest_dir: pkg.manifest_dir().to_path_buf(),
+                extra_env: meta.runtime_env,
+                is_harness: true,
+                is_integration_test: true,
+                fused_mod_map: meta.fused_mod_map,
+                fused_targets: if meta.fused_targets.is_empty() {
+                    shard_targets.clone()
+                } else {
+                    meta.fused_targets
+                },
+            });
+            return Ok(ShardBuildResult {
+                binaries: result_bins,
+                isolated_targets,
+                cache_hit: true,
+            });
+        }
+
+        let _ = fs::remove_file(&run_bin_path);
+        let _ = fs::remove_file(&tmp_dep_path);
+        let _ = fs::create_dir_all(&inc_dir);
+
+        let extra_extern_deps = extract_extern_artifact_paths(&base_args, &captured.cwd);
+        let mut args = base_args;
+        args.push(format!("--emit=dep-info={},link", tmp_dep_path.display()));
+        args.push("-o".to_string());
+        args.push(run_bin_path.to_string_lossy().to_string());
+        args.push("-C".to_string());
+        args.push(format!("incremental={}", inc_dir.display()));
+        args.push("-C".to_string());
+        args.push(format!("linker={}", shims.linker_shim.display()));
 
         let real_linker = captured_linker
             .filter(|l| Path::new(l) != shims.linker_shim)
             .or_else(|| env::var(linker_env_var_name(host_triple)).ok())
             .unwrap_or_else(|| "cc".to_string());
 
-        let mut merged_env = inherited_clean_env();
-        merged_env.extend(captured.env.clone());
-
         let mut cmd = Command::new(&captured.rustc);
-        cmd.args(&rewritten)
+        cmd.args(&args)
             .current_dir(&captured.cwd)
             .env_clear()
             .envs(&merged_env)
@@ -84,16 +165,52 @@ pub fn build_fused_package_binaries(
                 .iter()
                 .map(|e| (e.mod_ident.clone(), e.target.name.clone()))
                 .collect();
+            let target_name = if total_shards > 1 {
+                format!(
+                    "{}::fused-s{}/{}({})",
+                    pkg.name,
+                    shard_idx + 1,
+                    total_shards,
+                    shard_targets.len()
+                )
+            } else {
+                format!("{}::fused({})", pkg.name, shard_targets.len())
+            };
+
+            if !opts.no_cache && tmp_dep_path.is_file() {
+                let _ = commit_cache_slot(
+                    &slot,
+                    &run_bin_path,
+                    &tmp_dep_path,
+                    &captured.cwd,
+                    &[synth.root_rs.as_path()],
+                    &extra_extern_deps,
+                    fingerprint,
+                    target_name.clone(),
+                    runtime_env.clone(),
+                    fused_mod_map.clone(),
+                    shard_targets.clone(),
+                );
+            }
+
+            // Always execute the run-owned `run_bin_path` so concurrent cache updates or pruning
+            // can never replace the executable before spawn.
             result_bins.push(CompiledBinary {
                 package_name: pkg.name.clone(),
-                target_name: format!("{}::fused({})", pkg.name, plan.fusable.len()),
-                executable: fused_bin_path,
+                target_name,
+                executable: run_bin_path,
                 manifest_dir: pkg.manifest_dir().to_path_buf(),
                 extra_env: runtime_env,
                 is_harness: true,
+                is_integration_test: true,
                 fused_mod_map,
+                fused_targets: shard_targets.clone(),
             });
-            return Ok(result_bins);
+            return Ok(ShardBuildResult {
+                binaries: result_bins,
+                isolated_targets,
+                cache_hit: false,
+            });
         }
 
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -101,10 +218,10 @@ pub fn build_fused_package_binaries(
         // Fail-closed targeted isolation retry: if rustc points at specific fused files,
         // move those files to standalone and retry fusion once for the remaining files.
         if attempt == 1 {
-            let offending = find_offending_targets(&stderr, &plan.fusable);
-            if !offending.is_empty() && plan.fusable.len().saturating_sub(offending.len()) >= 2 {
+            let offending = find_offending_targets(&stderr, shard_targets);
+            if !offending.is_empty() && shard_targets.len().saturating_sub(offending.len()) >= 2 {
                 let mut moved = Vec::new();
-                plan.fusable.retain(|t| {
+                shard_targets.retain(|t| {
                     if offending.contains(&t.name) {
                         moved.push(t.clone());
                         false
@@ -116,10 +233,11 @@ pub fn build_fused_package_binaries(
                     "{}: kept {} standalone after fusion compile conflict, retrying remaining {}",
                     pkg.name,
                     offending.join(", "),
-                    plan.fusable.len()
+                    shard_targets.len()
                 ));
                 let standalone_bins = compile_standalone_tests(
                     opts,
+                    all_selected,
                     pkg,
                     &moved,
                     host_triple,
@@ -128,12 +246,7 @@ pub fn build_fused_package_binaries(
                     target_dir_override,
                 )?;
                 result_bins.extend(standalone_bins);
-                for target in moved {
-                    plan.isolated.push(IsolatedTestTarget {
-                        target,
-                        reason: "fusion compile fallback".to_string(),
-                    });
-                }
+                isolated_targets.extend(moved);
                 continue;
             }
         }
@@ -143,6 +256,39 @@ pub fn build_fused_package_binaries(
             stderr,
         });
     }
+}
+
+fn compute_shard_fingerprint(
+    captured: &CapturedRustcInvocation,
+    base_args: &[String],
+    ephemeral_root_rs: &Path,
+    synth_source: &str,
+) -> String {
+    let root_str = ephemeral_root_rs.to_string_lossy();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(captured.rustc.to_string_lossy().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(captured.cwd.to_string_lossy().as_bytes());
+    buf.push(0);
+    for arg in base_args {
+        // Normalize the run-owned shadow root path so identical shadow contents hit across runs.
+        if arg == root_str.as_ref() {
+            buf.extend_from_slice(b"<fused_root_rs>");
+        } else {
+            buf.extend_from_slice(arg.as_bytes());
+        }
+        buf.push(0);
+    }
+    buf.push(1);
+    for (k, v) in &captured.env {
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(b'=');
+        buf.extend_from_slice(v.as_bytes());
+        buf.push(0);
+    }
+    buf.push(2);
+    buf.extend_from_slice(synth_source.as_bytes());
+    sha256_hex(&[&buf])
 }
 
 fn find_offending_targets(stderr: &str, fusable: &[TargetInfo]) -> Vec<String> {
@@ -196,18 +342,20 @@ fn capture_carrier_invocation(
     })
 }
 
-fn rewrite_rustc_args(
+fn rewrite_rustc_base_args(
     captured: &CapturedRustcInvocation,
     carrier_src: &Path,
     fused_root: &Path,
-    fused_bin: &Path,
     pkg_name: &str,
-    linker_shim: &Path,
+    shard_idx: usize,
 ) -> (Vec<String>, Option<String>) {
     let carrier_canon = fs::canonicalize(carrier_src).unwrap_or_else(|_| carrier_src.to_path_buf());
-    let fused_crate_name = format!("{}_galv_fused", sanitize_slug(pkg_name).replace('-', "_"));
+    let fused_crate_name = format!(
+        "{}_galv_fused_s{shard_idx}",
+        sanitize_slug(pkg_name).replace('-', "_")
+    );
 
-    let mut out = Vec::with_capacity(captured.args.len() + 6);
+    let mut out = Vec::with_capacity(captured.args.len() + 8);
     let mut i = 0;
     let mut replaced_source = false;
     let mut captured_linker: Option<String> = None;
@@ -233,7 +381,6 @@ fn rewrite_rustc_args(
         }
 
         if arg.starts_with("--emit=") {
-            out.push("--emit=link".to_string());
             i += 1;
             continue;
         }
@@ -245,7 +392,10 @@ fn rewrite_rustc_args(
                 i += 2;
                 continue;
             }
-            if val.starts_with("extra-filename=") || val.starts_with("metadata=") {
+            if val.starts_with("extra-filename=")
+                || val.starts_with("metadata=")
+                || val.starts_with("incremental=")
+            {
                 i += 2;
                 continue;
             }
@@ -257,7 +407,10 @@ fn rewrite_rustc_args(
                 i += 1;
                 continue;
             }
-            if rest.starts_with("extra-filename=") || rest.starts_with("metadata=") {
+            if rest.starts_with("extra-filename=")
+                || rest.starts_with("metadata=")
+                || rest.starts_with("incremental=")
+            {
                 i += 1;
                 continue;
             }
@@ -278,10 +431,6 @@ fn rewrite_rustc_args(
         out.push(fused_root.to_string_lossy().to_string());
     }
 
-    out.push("-o".to_string());
-    out.push(fused_bin.to_string_lossy().to_string());
-    out.push("-C".to_string());
-    out.push(format!("linker={}", linker_shim.display()));
     (out, captured_linker)
 }
 

@@ -1,8 +1,15 @@
 [package]
-name = "galv-cli"
+name = "galv"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+description = "Modular, Cargo-native build, run, and test accelerator for Rust (Galvanize)"
+keywords = ["cargo", "testing", "build", "linker", "rust"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing", "development-tools::build-utils"]
 
 [[bin]]
 name = "galv"

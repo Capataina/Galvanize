@@ -1,15 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use galv_core::{
+    progress_events::{ProgressEvent, ProgressSink},
     run_metrics::{TestCounts, TestOutcome, parse_libtest_identities},
     workspace_graph::{PackageInfo, TargetInfo},
 };
 
 use crate::{
     EngineError, EngineOptions,
-    linker_timer::{WrapperShims, apply_linker_shim_env},
+    linker_timer::{WrapperShims, apply_linker_shim_env, shell_split},
 };
 
 /// A compiled test executable (unit, standalone integration, or pass-synthesised binary)
@@ -22,9 +29,23 @@ pub struct CompiledBinary {
     pub manifest_dir: PathBuf,
     pub extra_env: BTreeMap<String, String>,
     pub is_harness: bool,
+    pub is_integration_test: bool,
     /// For fused integration binaries, maps each synthesised module ident (`my_test`)
     /// back to its original Cargo test target name (`my-test`) for exact per-test identity parity.
     pub fused_mod_map: HashMap<String, String>,
+    /// Constituent integration test targets inside a fused shard (empty for non-fused binaries),
+    /// enabling fail-closed standalone verification if a fused shard hits a hidden process-global
+    /// collision or abort at runtime.
+    pub fused_targets: Vec<TargetInfo>,
+}
+
+/// Execution outcome of one compiled test binary.
+#[derive(Debug, Clone)]
+pub struct BinaryExecOutcome {
+    pub counts: TestCounts,
+    pub identities: BTreeMap<String, TestOutcome>,
+    pub exit_code: i32,
+    pub failure_output: String,
 }
 
 pub fn cargo_base_cmd(
@@ -49,41 +70,57 @@ pub fn cargo_base_cmd(
     if !opts.features.is_empty() {
         cmd.arg("--features").arg(opts.features.join(","));
     }
+    if opts.release {
+        cmd.arg("--release");
+    }
+    if let Some(profile) = &opts.profile {
+        cmd.arg("--profile").arg(profile);
+    }
+    if opts.locked {
+        cmd.arg("--locked");
+    }
+    if opts.offline {
+        cmd.arg("--offline");
+    }
+    if opts.frozen {
+        cmd.arg("--frozen");
+    }
+    if let Some(target) = &opts.target {
+        cmd.arg("--target").arg(target);
+    }
     cmd
 }
 
-pub fn apply_package_selection(cmd: &mut Command, opts: &EngineOptions, selected: &[&PackageInfo]) {
-    if !opts.packages.is_empty() {
-        for pkg in &opts.packages {
-            cmd.arg("-p").arg(pkg);
-        }
-    } else if opts.all_workspace {
-        cmd.arg("--workspace");
-    } else {
-        for pkg in selected {
-            cmd.arg("-p").arg(&pkg.name);
-        }
+/// Emits explicit `-p <pkg>` flags from the already-resolved `selected` package list so
+/// planner, build, fallback, and doctests share one authoritative package selection (even
+/// when `--workspace --exclude '<glob>'` is used).
+pub fn apply_package_selection(
+    cmd: &mut Command,
+    _opts: &EngineOptions,
+    selected: &[&PackageInfo],
+) {
+    for pkg in selected {
+        cmd.arg("-p").arg(&pkg.name);
     }
 }
 
-pub fn target_features_satisfied(target: &TargetInfo, opts: &EngineOptions) -> bool {
-    if target.required_features.is_empty() || opts.all_features {
-        return true;
-    }
-    let enabled: HashSet<&str> = opts
-        .features
-        .iter()
-        .flat_map(|f| f.split([',', ' ']))
-        .filter(|s| !s.is_empty())
-        .collect();
-    target
-        .required_features
-        .iter()
-        .all(|req| enabled.contains(req.as_str()))
+pub fn target_features_satisfied(
+    pkg: &PackageInfo,
+    target: &TargetInfo,
+    opts: &EngineOptions,
+) -> bool {
+    pkg.target_features_satisfied(
+        target,
+        opts.all_features,
+        opts.no_default_features,
+        &opts.features,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile_standalone_tests(
     opts: &EngineOptions,
+    all_selected: &[&PackageInfo],
     pkg: &PackageInfo,
     targets: &[TargetInfo],
     host_triple: &str,
@@ -96,10 +133,14 @@ pub fn compile_standalone_tests(
     }
 
     let mut cmd = cargo_base_cmd(opts, "test", target_dir_override);
-    cmd.arg("--no-run")
-        .arg("--message-format=json")
-        .arg("-p")
-        .arg(&pkg.name);
+    cmd.arg("--no-run").arg("--message-format=json");
+    // Pass the full selected package set so Cargo preserves exact workspace feature
+    // unification even when compiling fallback or isolated tests for one package.
+    if all_selected.len() > 1 {
+        apply_package_selection(&mut cmd, opts, all_selected);
+    } else {
+        cmd.arg("-p").arg(&pkg.name);
+    }
     for t in targets {
         cmd.arg("--test").arg(&t.name);
     }
@@ -113,7 +154,12 @@ pub fn compile_standalone_tests(
         });
     }
 
-    Ok(parse_compiled_binaries(&out.stdout, &[pkg], true))
+    let wanted: HashSet<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+    let bins = parse_compiled_binaries(&out.stdout, &[pkg], true)
+        .into_iter()
+        .filter(|b| b.package_name == pkg.name && wanted.contains(b.target_name.as_str()))
+        .collect();
+    Ok(bins)
 }
 
 pub fn parse_compiled_binaries(
@@ -183,6 +229,7 @@ pub fn parse_compiled_binaries(
                 .get(pkg.id.as_str())
                 .is_some_and(|set| set.contains(&target_name));
             let is_harness = meta_harness && !manifest_non_harness;
+            let is_integration_test = target_kinds.contains(&"test");
             test_bins.push(CompiledBinary {
                 package_name: pkg.name.clone(),
                 target_name,
@@ -190,7 +237,9 @@ pub fn parse_compiled_binaries(
                 manifest_dir: pkg.manifest_dir().to_path_buf(),
                 extra_env: BTreeMap::new(),
                 is_harness,
+                is_integration_test,
                 fused_mod_map: HashMap::new(),
+                fused_targets: Vec::new(),
             });
         }
     }
@@ -206,20 +255,135 @@ pub fn parse_compiled_binaries(
     test_bins
 }
 
+/// Resolves Cargo's `target.<triple>.runner` setting from `CARGO_TARGET_<TRIPLE>_RUNNER`
+/// or `.cargo/config.toml` / `.cargo/config` walking up from `cwd` to `workspace_root`.
+pub fn resolve_target_runner(
+    cwd: &Path,
+    workspace_root: &Path,
+    triple: &str,
+) -> Option<Vec<String>> {
+    let upper = triple.to_ascii_uppercase().replace('-', "_");
+    let env_key = format!("CARGO_TARGET_{upper}_RUNNER");
+    if let Ok(val) = env::var(&env_key)
+        && !val.trim().is_empty()
+        && let Some(parts) = shell_split(&val)
+    {
+        return Some(parts);
+    }
+
+    let mut dir = Some(cwd);
+    while let Some(cur) = dir {
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let cfg_path = cur.join(rel);
+            if let Ok(raw) = fs::read_to_string(&cfg_path)
+                && let Some(mut runner) = parse_runner_from_cargo_config(&raw, triple)
+            {
+                // Resolve relative runner binaries against the config's parent directory (not
+                // a workspace member's manifest_dir), matching Cargo's config semantics.
+                if let Some(exe) = runner.first_mut()
+                    && (exe.contains('/') || exe.contains('\\'))
+                    && !Path::new(exe).is_absolute()
+                {
+                    *exe = cur.join(exe.as_str()).to_string_lossy().to_string();
+                }
+                return Some(runner);
+            }
+        }
+        if cur == workspace_root {
+            break;
+        }
+        dir = cur.parent();
+    }
+    None
+}
+
+fn parse_runner_from_cargo_config(raw: &str, triple: &str) -> Option<Vec<String>> {
+    let doc = raw.parse::<toml::Table>().ok()?;
+    let target_tbl = doc.get("target")?.as_table()?;
+    let entry = target_tbl.get(triple)?.as_table()?;
+    let runner_val = entry.get("runner")?;
+    if let Some(s) = runner_val.as_str() {
+        return shell_split(s);
+    }
+    if let Some(arr) = runner_val.as_array() {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        return (!parts.is_empty()).then_some(parts);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn execute_binaries(
     binaries: &[CompiledBinary],
     test_args: &[String],
+    target_tmpdir: &Path,
+    runner: Option<&[String]>,
+    parallel: bool,
+    sink: &dyn ProgressSink,
 ) -> Result<(TestCounts, BTreeMap<String, TestOutcome>, i32, String), EngineError> {
+    let items =
+        execute_binaries_per_item(binaries, test_args, target_tmpdir, runner, parallel, sink)?;
+    Ok(aggregate_binary_outcomes(items))
+}
+
+pub fn aggregate_binary_outcomes(
+    items: Vec<BinaryExecOutcome>,
+) -> (TestCounts, BTreeMap<String, TestOutcome>, i32, String) {
     let mut total_counts = TestCounts::default();
     let mut identities = BTreeMap::new();
     let mut exit_code = 0i32;
     let mut failure_output = String::new();
 
-    for bin in binaries {
-        let mut cmd = Command::new(&bin.executable);
+    for item in items {
+        total_counts.add(item.counts);
+        identities.extend(item.identities);
+        if exit_code == 0 && item.exit_code != 0 {
+            exit_code = item.exit_code;
+        }
+        failure_output.push_str(&item.failure_output);
+    }
+
+    (total_counts, identities, exit_code, failure_output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_binaries_per_item(
+    binaries: &[CompiledBinary],
+    test_args: &[String],
+    target_tmpdir: &Path,
+    runner: Option<&[String]>,
+    parallel: bool,
+    sink: &dyn ProgressSink,
+) -> Result<Vec<BinaryExecOutcome>, EngineError> {
+    if binaries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let _ = fs::create_dir_all(target_tmpdir);
+    let total = binaries.len();
+    let progress_lock = Mutex::new(0usize);
+    let force_serial = test_args_request_single_thread(test_args);
+    let show_passing_output = test_args
+        .iter()
+        .any(|a| a == "--nocapture" || a == "--show-output");
+
+    let run_one = |bin: &CompiledBinary| -> Result<BinaryExecOutcome, EngineError> {
+        let started = Instant::now();
+        let mut cmd = if let Some((runner_exe, runner_args)) = runner.and_then(|r| r.split_first())
+        {
+            let mut c = Command::new(runner_exe);
+            c.args(runner_args).arg(&bin.executable);
+            c
+        } else {
+            Command::new(&bin.executable)
+        };
         cmd.current_dir(&bin.manifest_dir)
             .env("CARGO_MANIFEST_DIR", &bin.manifest_dir)
-            .env("CARGO_PKG_NAME", &bin.package_name);
+            .env("CARGO_PKG_NAME", &bin.package_name)
+            .env("CARGO_TARGET_TMPDIR", target_tmpdir);
         for (k, v) in &bin.extra_env {
             cmd.env(k, v);
         }
@@ -228,12 +392,15 @@ pub fn execute_binaries(
         }
 
         let out = cmd.output()?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
 
+        let mut counts = TestCounts::default();
+        let mut identities = BTreeMap::new();
         if bin.is_harness {
-            total_counts.add(TestCounts::parse_libtest_output(&stdout));
-            let bin_ids = parse_libtest_identities(&stdout, |raw_name| {
+            counts = TestCounts::parse_libtest_output(&stdout);
+            identities = parse_libtest_identities(&stdout, |raw_name| {
                 if !bin.fused_mod_map.is_empty()
                     && let Some((mod_ident, rest)) = raw_name.split_once("::")
                     && let Some(orig_target) = bin.fused_mod_map.get(mod_ident)
@@ -242,13 +409,14 @@ pub fn execute_binaries(
                 }
                 format!("{}::{}::{}", bin.package_name, bin.target_name, raw_name)
             });
-            identities.extend(bin_ids);
         }
 
+        let mut exit_code = 0i32;
+        let mut failure_output = String::new();
+        let mut failure_snippet = None;
+
         if !out.status.success() {
-            if exit_code == 0 {
-                exit_code = out.status.code().unwrap_or(101);
-            }
+            exit_code = out.status.code().unwrap_or(101);
             failure_output.push_str(&format!(
                 "--- failed: {}::{} ---\n",
                 bin.package_name, bin.target_name
@@ -265,10 +433,93 @@ pub fn execute_binaries(
                     failure_output.push('\n');
                 }
             }
+            failure_snippet = Some(failure_output.clone());
+        } else if show_passing_output {
+            // Stream requested diagnostics to stderr so `--json` stdout stays machine-clean
+            // while interactive `--nocapture` / `--show-output` runs never swallow output.
+            let mut err_stream = io::stderr().lock();
+            if !stdout.is_empty() {
+                let _ = err_stream.write_all(stdout.as_bytes());
+            }
+            if !stderr.is_empty() {
+                let _ = err_stream.write_all(stderr.as_bytes());
+            }
+            let _ = err_stream.flush();
         }
-    }
 
-    Ok((total_counts, identities, exit_code, failure_output))
+        if let Ok(mut done) = progress_lock.lock() {
+            *done += 1;
+            sink.on_event(ProgressEvent::BinaryFinished {
+                package: bin.package_name.clone(),
+                target: bin.target_name.clone(),
+                passed: counts.passed,
+                failed: counts.failed,
+                ignored: counts.ignored,
+                elapsed_ms,
+                completed: *done,
+                total,
+                failure_snippet,
+            });
+        }
+
+        Ok(BinaryExecOutcome {
+            counts,
+            identities,
+            exit_code,
+            failure_output,
+        })
+    };
+
+    let per_bin_results: Vec<Result<BinaryExecOutcome, EngineError>> =
+        if parallel && !force_serial && binaries.len() > 1 {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2);
+            // Bound concurrent test-binary processes so we saturate I/O and small-suite binaries
+            // without oversubscribing libtest's internal thread pools.
+            let workers = (cores / 2).clamp(2, 4).min(binaries.len());
+            let next_idx = AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<BinaryExecOutcome, EngineError>>>> = (0
+                ..binaries.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next_ref = &next_idx;
+                    let slots_ref = &slots;
+                    let run_ref = &run_one;
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= binaries.len() {
+                                break;
+                            }
+                            let res = run_ref(&binaries[idx]);
+                            if let Ok(mut guard) = slots_ref[idx].lock() {
+                                *guard = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+
+            slots
+                .into_iter()
+                .map(|m| {
+                    m.into_inner().ok().flatten().unwrap_or_else(|| {
+                        Err(EngineError::RustcFailed {
+                            status: 1,
+                            stderr: "test execution worker panicked".to_string(),
+                        })
+                    })
+                })
+                .collect()
+        } else {
+            binaries.iter().map(run_one).collect()
+        };
+
+    per_bin_results.into_iter().collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,26 +581,28 @@ pub fn warm_workspace_deps(
     shims: &WrapperShims,
     target_dir_override: Option<&Path>,
 ) -> Result<(), EngineError> {
-    for pkg in selected {
-        if !pkg.has_lib() && !pkg.has_bins() {
-            continue;
-        }
-        let mut cmd = cargo_base_cmd(opts, "test", target_dir_override);
-        cmd.arg("--no-run").arg("-p").arg(&pkg.name);
-        if pkg.has_lib() {
-            cmd.arg("--lib");
-        }
-        if pkg.has_bins() {
-            cmd.arg("--bins");
-        }
-        apply_linker_shim_env(&mut cmd, shims, host_triple, None);
-        let out = cmd.output()?;
-        if !out.status.success() {
-            return Err(EngineError::CargoFailed {
-                status: out.status.code().unwrap_or(1),
-                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-            });
-        }
+    let any_lib = selected.iter().any(|p| p.has_lib());
+    let any_bins = selected.iter().any(|p| p.has_bins());
+    if !any_lib && !any_bins {
+        return Ok(());
+    }
+
+    let mut cmd = cargo_base_cmd(opts, "test", target_dir_override);
+    cmd.arg("--no-run");
+    apply_package_selection(&mut cmd, opts, selected);
+    if any_lib {
+        cmd.arg("--lib");
+    }
+    if any_bins {
+        cmd.arg("--bins");
+    }
+    apply_linker_shim_env(&mut cmd, shims, host_triple, None);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(EngineError::CargoFailed {
+            status: out.status.code().unwrap_or(1),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        });
     }
     Ok(())
 }
@@ -368,6 +621,15 @@ pub fn clean_selected_packages(
         if let Some(manifest) = &opts.manifest_path {
             cmd.arg("--manifest-path").arg(manifest);
         }
+        if opts.release {
+            cmd.arg("--release");
+        }
+        if let Some(profile) = &opts.profile {
+            cmd.arg("--profile").arg(profile);
+        }
+        if let Some(target) = &opts.target {
+            cmd.arg("--target").arg(target);
+        }
         if let Some(target_dir) = target_dir_override {
             cmd.env("CARGO_TARGET_DIR", target_dir);
         }
@@ -380,4 +642,17 @@ pub fn clean_selected_packages(
         }
     }
     Ok(())
+}
+
+fn test_args_request_single_thread(test_args: &[String]) -> bool {
+    let mut iter = test_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--test-threads=1" {
+            return true;
+        }
+        if arg == "--test-threads" && iter.next().map(String::as_str) == Some("1") {
+            return true;
+        }
+    }
+    false
 }

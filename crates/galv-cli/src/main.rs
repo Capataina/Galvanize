@@ -1,19 +1,23 @@
 use std::env;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use galv_core::{
     galv_config::GalvConfig,
     pass_contract::{PassId, PassTarget},
+    progress_events::ProgressSink,
     workspace_graph::WorkspaceGraph,
 };
 use galv_engine::{
-    EngineOptions, compare_bench::run_compare, linker_timer::maybe_handle_wrapper_mode,
-    pipeline_runner::run_pipeline,
+    EngineOptions, FuseShardsMode, compare_bench::run_compare_with_progress,
+    linker_timer::maybe_handle_wrapper_mode, pipeline_runner::run_pipeline_with_progress,
 };
 use galv_passes::pass_registry::PassRegistry;
-use galv_ui::{RenderOptions, render_compare_report, render_run_report};
+use galv_ui::{
+    LiveMode, LiveProgressView, RenderOptions, render_compare_report, render_run_report,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,7 +33,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Run Cargo tests with composable Galvanize optimization passes.
-    Test(TestArgs),
+    Test(Box<TestArgs>),
 
     /// List registered optimization passes, targets, and compatibility metadata.
     Passes,
@@ -37,9 +41,21 @@ enum Commands {
 
 #[derive(Debug, Args)]
 struct TestArgs {
-    /// Consolidate compatible tests/*.rs integration test binaries into 1 binary per crate.
+    /// Optional positional test name filter (identical to `cargo test <TESTNAME>`).
+    #[arg(value_name = "TESTNAME")]
+    testname: Option<String>,
+
+    /// Consolidate compatible tests/*.rs integration test binaries into adaptive sharded binaries.
     #[arg(long)]
     fuse_bins: bool,
+
+    /// Control fused shard count per crate: `auto` (default) or a positive integer `N`.
+    #[arg(long, default_value = "auto")]
+    fuse_shards: FuseShardsMode,
+
+    /// Disable reading/writing the 1-slot warm fused binary cache (also `GALV_NO_CACHE=1`).
+    #[arg(long)]
+    no_cache: bool,
 
     /// Run vanilla `cargo test` vs. active passes side-by-side and print speedup & parity diff.
     #[arg(long)]
@@ -49,9 +65,17 @@ struct TestArgs {
     #[arg(long)]
     integration_only: bool,
 
+    /// Compile tests without executing them (identical to `cargo test --no-run`).
+    #[arg(long)]
+    no_run: bool,
+
     /// Package(s) to test (repeatable, identical to `cargo test -p`).
     #[arg(short = 'p', long = "package")]
     packages: Vec<String>,
+
+    /// Exclude package(s) from the test run (repeatable, identical to `cargo test --exclude`).
+    #[arg(long = "exclude")]
+    exclude: Vec<String>,
 
     /// Test all packages in the Cargo workspace.
     #[arg(long)]
@@ -69,6 +93,34 @@ struct TestArgs {
     #[arg(long)]
     no_default_features: bool,
 
+    /// Build artifacts in release mode, with optimizations.
+    #[arg(short = 'r', long)]
+    release: bool,
+
+    /// Build artifacts with the specified Cargo profile.
+    #[arg(long)]
+    profile: Option<String>,
+
+    /// Assert that `Cargo.lock` will remain unchanged.
+    #[arg(long)]
+    locked: bool,
+
+    /// Run without accessing the network.
+    #[arg(long)]
+    offline: bool,
+
+    /// Equivalent to specifying both `--locked` and `--offline`.
+    #[arg(long)]
+    frozen: bool,
+
+    /// Build for the target triple.
+    #[arg(long)]
+    target: Option<String>,
+
+    /// Forward `--nocapture` directly to test harness binaries.
+    #[arg(long)]
+    nocapture: bool,
+
     /// Path to Cargo.toml.
     #[arg(long)]
     manifest_path: Option<PathBuf>,
@@ -83,14 +135,14 @@ struct TestArgs {
 }
 
 fn main() {
-    // Handle multi-call shims (`galv-rustc-shim` / `galv-link-shim`) before clap parses args.
+    // Handle multi-call linker shim (`galv-link-shim`) before clap parses args.
     if let Some(code) = maybe_handle_wrapper_mode() {
         process::exit(code);
     }
 
     let cli = Cli::parse();
     let exit_code = match cli.command {
-        Commands::Test(args) => run_test_command(args),
+        Commands::Test(args) => run_test_command(*args),
         Commands::Passes => run_passes_command(),
     };
     process::exit(exit_code);
@@ -159,24 +211,55 @@ fn run_test_command(args: TestArgs) -> i32 {
         }
     };
 
+    let mut test_args = Vec::new();
+    if let Some(filter) = args.testname {
+        test_args.push(filter);
+    }
+    if args.nocapture && !args.test_args.iter().any(|a| a == "--nocapture") {
+        test_args.push("--nocapture".to_string());
+    }
+    test_args.extend(args.test_args);
+
+    let no_cache = args.no_cache
+        || env::var("GALV_NO_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+
     let opts = EngineOptions {
         cwd,
         manifest_path: args.manifest_path,
         packages: args.packages,
+        exclude: args.exclude,
         all_workspace: args.workspace,
         features: args.features,
         all_features: args.all_features,
         no_default_features: args.no_default_features,
-        test_args: args.test_args,
+        release: args.release,
+        profile: args.profile,
+        no_run: args.no_run,
+        locked: args.locked,
+        offline: args.offline,
+        frozen: args.frozen,
+        target: args.target,
+        test_args,
         galv_exe,
         integration_only: args.integration_only,
+        fuse_shards: args.fuse_shards,
+        no_cache,
     };
 
     let render_opts = RenderOptions::detect();
+    let progress = if args.json && env::var_os("GALV_PROGRESS_STDERR").is_none() {
+        Arc::new(LiveProgressView::with_mode(LiveMode::PlainLines))
+    } else {
+        Arc::new(LiveProgressView::detect())
+    };
+    let progress_sink: Arc<dyn ProgressSink> = progress.clone();
 
     if args.compare {
-        match run_compare(&opts, &active_passes) {
+        match run_compare_with_progress(&opts, &active_passes, progress_sink) {
             Ok(outcome) => {
+                progress.finish();
                 if !outcome.failure_output.is_empty() {
                     eprint!("{}", outcome.failure_output);
                 }
@@ -197,13 +280,15 @@ fn run_test_command(args: TestArgs) -> i32 {
                 outcome.report.baseline.exit_code
             }
             Err(err) => {
+                progress.finish();
                 eprintln!("galv: {err}");
                 1
             }
         }
     } else {
-        match run_pipeline(&opts, &active_passes) {
+        match run_pipeline_with_progress(&opts, &active_passes, progress_sink) {
             Ok(outcome) => {
+                progress.finish();
                 if !outcome.failure_output.is_empty() {
                     eprint!("{}", outcome.failure_output);
                 }
@@ -218,6 +303,7 @@ fn run_test_command(args: TestArgs) -> i32 {
                 outcome.report.exit_code
             }
             Err(err) => {
+                progress.finish();
                 eprintln!("galv: {err}");
                 1
             }

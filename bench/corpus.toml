@@ -1,0 +1,34 @@
+# Pinned open-source Rust corpus for `just bench` (`xtask`).
+# Zero manual crate lists: `xtask` auto-discovers applicable crates via
+# `galv-core` + `galv-passes` + host preflight.
+
+[[repo]]
+name = "galvanize"
+path = "."
+top = 6
+
+[[repo]]
+name = "burn"
+url = "https://github.com/tracel-ai/burn.git"
+rev = "b35ba837a6ec19631f11837cc1da336292ebd4c4"
+top = 6
+
+[[repo]]
+name = "tokio"
+url = "https://github.com/tokio-rs/tokio.git"
+rev = "c0187b1b035d88c25f42d1fc3e60011791ad8196"
+features = ["full"]
+top = 6
+
+[[repo]]
+name = "reqwest"
+url = "https://github.com/seanmonstar/reqwest.git"
+rev = "2d987b7920fd2b1bb8bc2e03888a8d5614e476e8"
+top = 6
+
+[[repo]]
+name = "clap"
+url = "https://github.com/clap-rs/clap.git"
+rev = "275db34ea9ac56b0f07bba784ab77a535bb492cc"
+features = ["derive", "cargo", "env"]
+top = 6

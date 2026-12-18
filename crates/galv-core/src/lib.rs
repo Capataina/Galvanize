@@ -1,5 +1,6 @@
 pub mod galv_config;
 pub mod pass_contract;
+pub mod progress_events;
 pub mod run_metrics;
 pub mod workspace_graph;
 

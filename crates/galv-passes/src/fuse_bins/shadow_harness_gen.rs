@@ -16,6 +16,7 @@ pub struct FusedModuleEntry {
 #[derive(Debug, Clone)]
 pub struct SynthesisedCrate {
     pub root_rs: PathBuf,
+    pub source: String,
     pub entries: Vec<FusedModuleEntry>,
 }
 
@@ -26,7 +27,23 @@ pub fn synthesise_fused_root(
     package_name: &str,
     targets: &[TargetInfo],
 ) -> Result<SynthesisedCrate, EngineError> {
-    let dir = base_dir.join("fused").join(sanitize_slug(package_name));
+    synthesise_fused_shard(base_dir, package_name, None, targets)
+}
+
+/// Shard-aware variant of [`synthesise_fused_root`]: puts each shard under
+/// `<base_dir>/fused/<pkg>-s<shard_idx>/fused_tests.rs` so shards compile in parallel with
+/// zero path collisions and stable incremental cache keys.
+pub fn synthesise_fused_shard(
+    base_dir: &Path,
+    package_name: &str,
+    shard_idx: Option<usize>,
+    targets: &[TargetInfo],
+) -> Result<SynthesisedCrate, EngineError> {
+    let dir_name = match shard_idx {
+        Some(idx) => format!("{}-s{idx}", sanitize_slug(package_name)),
+        None => sanitize_slug(package_name),
+    };
+    let dir = base_dir.join("fused").join(dir_name);
     fs::create_dir_all(&dir)?;
 
     let mut used_idents = HashSet::new();
@@ -57,10 +74,14 @@ pub fn synthesise_fused_root(
     let root_rs = dir.join("fused_tests.rs");
     let unchanged = fs::read_to_string(&root_rs).ok().as_deref() == Some(source.as_str());
     if !unchanged {
-        fs::write(&root_rs, source)?;
+        fs::write(&root_rs, &source)?;
     }
 
-    Ok(SynthesisedCrate { root_rs, entries })
+    Ok(SynthesisedCrate {
+        root_rs,
+        source,
+        entries,
+    })
 }
 
 pub fn sanitize_slug(raw: &str) -> String {

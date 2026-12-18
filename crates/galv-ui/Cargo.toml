@@ -2,7 +2,14 @@
 name = "galv-ui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+description = "Terminal report and live progress views for Galvanize (galv)"
+keywords = ["cargo", "cli", "terminal", "testing", "galvanize"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
 
 [dependencies]
 galv-core.workspace = true

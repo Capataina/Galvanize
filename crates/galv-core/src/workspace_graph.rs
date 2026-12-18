@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +25,8 @@ pub struct PackageInfo {
     pub manifest_path: PathBuf,
     pub edition: String,
     pub targets: Vec<TargetInfo>,
+    #[serde(default)]
+    pub features: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -96,6 +98,19 @@ impl WorkspaceGraph {
         filter: &[String],
         all_workspace: bool,
     ) -> Result<Vec<&PackageInfo>, CoreError> {
+        self.selected_packages_with_exclude(filter, &[], all_workspace)
+    }
+
+    /// Same as [`selected_packages`], excluding any package names or globs listed in `exclude`
+    /// (matching `cargo test --workspace --exclude <SPEC>`).
+    pub fn selected_packages_with_exclude(
+        &self,
+        filter: &[String],
+        exclude: &[String],
+        all_workspace: bool,
+    ) -> Result<Vec<&PackageInfo>, CoreError> {
+        let is_excluded = |name: &str| exclude.iter().any(|pat| glob_matches(pat, name));
+
         if !filter.is_empty() {
             let mut matched = Vec::new();
             for wanted in filter {
@@ -104,6 +119,9 @@ impl WorkspaceGraph {
                     .iter()
                     .find(|p| self.workspace_members.contains(&p.id) && &p.name == wanted)
                     .ok_or_else(|| CoreError::UnknownPackage(wanted.clone()))?;
+                if is_excluded(&pkg.name) {
+                    continue;
+                }
                 if !matched
                     .iter()
                     .any(|existing: &&PackageInfo| existing.id == pkg.id)
@@ -123,7 +141,7 @@ impl WorkspaceGraph {
         Ok(self
             .packages
             .iter()
-            .filter(|p| member_ids.contains(&p.id))
+            .filter(|p| member_ids.contains(&p.id) && !is_excluded(&p.name))
             .collect())
     }
 }
@@ -152,10 +170,98 @@ impl PackageInfo {
             .any(|t| t.kind.iter().any(|k| k == "bin"))
     }
 
+    pub fn has_examples(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "example"))
+    }
+
+    /// Computes the set of features enabled on this package given Cargo feature flags,
+    /// including `default` (unless `no_default_features`), `pkg/feat` prefixes, and
+    /// transitive feature implications declared in `[features]`.
+    pub fn resolved_enabled_features(
+        &self,
+        all_features: bool,
+        no_default_features: bool,
+        cli_features: &[String],
+    ) -> HashSet<String> {
+        let mut enabled = HashSet::new();
+        let mut queue = VecDeque::new();
+
+        if all_features {
+            for feat in self.features.keys() {
+                if enabled.insert(feat.clone()) {
+                    queue.push_back(feat.clone());
+                }
+            }
+        } else {
+            if !no_default_features && self.features.contains_key("default") {
+                enabled.insert("default".to_string());
+                queue.push_back("default".to_string());
+            }
+            for raw in cli_features {
+                for token in raw.split([',', ' ']).filter(|s| !s.is_empty()) {
+                    let feat = if let Some((pkg, sub)) = token.split_once('/') {
+                        if pkg == self.name { sub } else { continue }
+                    } else {
+                        token
+                    };
+                    if enabled.insert(feat.to_string()) {
+                        queue.push_back(feat.to_string());
+                    }
+                }
+            }
+        }
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(deps) = self.features.get(&cur) {
+                for dep in deps {
+                    let local = dep
+                        .strip_prefix("dep:")
+                        .or_else(|| dep.split_once('/').map(|(p, _)| p))
+                        .unwrap_or(dep);
+                    if !local.is_empty() && enabled.insert(local.to_string()) {
+                        queue.push_back(local.to_string());
+                    }
+                    if enabled.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+
+        enabled
+    }
+
+    pub fn target_features_satisfied(
+        &self,
+        target: &TargetInfo,
+        all_features: bool,
+        no_default_features: bool,
+        cli_features: &[String],
+    ) -> bool {
+        if target.required_features.is_empty() || all_features {
+            return true;
+        }
+        let enabled = self.resolved_enabled_features(false, no_default_features, cli_features);
+        target
+            .required_features
+            .iter()
+            .all(|req| enabled.contains(req))
+    }
+
     pub fn integration_tests(&self) -> Vec<&TargetInfo> {
         self.targets
             .iter()
             .filter(|t| t.kind.iter().any(|k| k == "test"))
+            .collect()
+    }
+
+    /// Returns `[[example]]` targets marked `test = true` (which `cargo test` executes).
+    pub fn testable_examples(&self) -> Vec<&TargetInfo> {
+        self.targets
+            .iter()
+            .filter(|t| t.test && t.kind.iter().any(|k| k == "example"))
             .collect()
     }
 
@@ -186,6 +292,36 @@ impl PackageInfo {
         }
         out
     }
+}
+
+/// Simple `*` / `?` glob matcher matching Cargo's `--exclude` package pattern semantics.
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]

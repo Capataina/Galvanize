@@ -14,5 +14,13 @@ lint:
 
 # Dogfood `galv test --fuse-bins --compare` directly on Galvanize itself.
 dogfood:
-    cargo build -p galv-cli
+    cargo build -p galv
     ./target/debug/galv test --fuse-bins --compare
+
+# Benchmark `galv --fuse-bins` across the pinned OSS corpus in `bench/corpus.toml`.
+bench *ARGS:
+    cargo run --quiet -p xtask -- bench {{ARGS}}
+
+# Benchmark `galv --fuse-bins` against any external git URL or local Cargo workspace path.
+bench-repo TARGET *ARGS:
+    cargo run --quiet -p xtask -- bench --repo {{TARGET}} {{ARGS}}

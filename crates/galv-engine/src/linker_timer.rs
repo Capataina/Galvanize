@@ -12,23 +12,18 @@ use serde::{Deserialize, Serialize};
 use crate::EngineError;
 
 pub const ENV_WRAPPER_MODE: &str = "GALV_WRAPPER_MODE";
-pub const ENV_CAPTURE_OUT: &str = "GALV_CAPTURE_OUT";
 pub const ENV_LINKER_LOG: &str = "GALV_LINKER_LOG";
 pub const ENV_REAL_LINKER: &str = "GALV_REAL_LINKER";
-pub const PROBE_CFG_NAME: &str = "galv_probe";
-pub const CAPTURE_SENTINEL_EXIT: i32 = 88;
 
-const RUSTC_SHIM_NAME: &str = "galv-rustc-shim";
 const LINKER_SHIM_NAME: &str = "galv-link-shim";
 
-/// Stable multi-call shim symlinks under `target/galv/bin/`.
+/// Stable multi-call shim symlink under `target/galv/bin/`.
 #[derive(Debug, Clone)]
 pub struct WrapperShims {
-    pub rustc_shim: PathBuf,
     pub linker_shim: PathBuf,
 }
 
-/// Captured exact `rustc` invocation recorded by `galv-rustc-shim` during carrier probing.
+/// Captured exact `rustc` invocation parsed from `cargo rustc -vv -- --print=crate-name`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapturedRustcInvocation {
     pub rustc: PathBuf,
@@ -37,89 +32,20 @@ pub struct CapturedRustcInvocation {
     pub cwd: PathBuf,
 }
 
-/// Self-dispatched entry point for `galv` when invoked via multi-call shims
-/// (`galv-rustc-shim` / `galv-link-shim`) or `GALV_WRAPPER_MODE`.
-///
-/// Distinct `argv[0]` shim names let `RUSTC_WORKSPACE_WRAPPER` and
-/// `CARGO_TARGET_<TRIPLE>_LINKER` run concurrently inside the same Cargo process
-/// without colliding on a shared environment variable.
+/// Self-dispatched entry point for `galv` when invoked via `galv-link-shim`
+/// or `GALV_WRAPPER_MODE=linker`.
 pub fn maybe_handle_wrapper_mode() -> Option<i32> {
     if let Some(arg0) = env::args_os().next()
         && let Some(name) = Path::new(&arg0).file_name().and_then(|n| n.to_str())
+        && name == LINKER_SHIM_NAME
     {
-        if name == RUSTC_SHIM_NAME {
-            return Some(handle_capture_wrapper());
-        }
-        if name == LINKER_SHIM_NAME {
-            return Some(handle_linker_wrapper());
-        }
+        return Some(handle_linker_wrapper());
     }
 
     let mode = env::var(ENV_WRAPPER_MODE).ok()?;
     match mode.as_str() {
-        "capture" => Some(handle_capture_wrapper()),
         "linker" => Some(handle_linker_wrapper()),
         _ => None,
-    }
-}
-
-fn handle_capture_wrapper() -> i32 {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("galv capture wrapper: missing rustc executable argument");
-        return 2;
-    }
-
-    let rustc = PathBuf::from(&args[1]);
-    let rustc_args = &args[2..];
-
-    if let Some(stripped_args) = strip_probe_cfg(rustc_args) {
-        let Some(out_path) = env::var_os(ENV_CAPTURE_OUT) else {
-            eprintln!("galv capture wrapper: {ENV_CAPTURE_OUT} not set");
-            return 2;
-        };
-
-        let mut env_map = BTreeMap::new();
-        for (k, v) in env::vars() {
-            if is_safe_compiler_env(&k) {
-                env_map.insert(k, v);
-            }
-        }
-
-        let payload = CapturedRustcInvocation {
-            rustc,
-            args: stripped_args,
-            env: env_map,
-            cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        };
-
-        match serde_json::to_vec_pretty(&payload).and_then(|bytes| {
-            write_private_file(Path::new(&out_path), &bytes).map_err(serde_json::Error::io)
-        }) {
-            Ok(()) => return CAPTURE_SENTINEL_EXIT,
-            Err(err) => {
-                eprintln!("galv capture wrapper: failed to write capture payload: {err}");
-                return 2;
-            }
-        }
-    }
-
-    // Not the probed carrier target — forward transparently to real rustc.
-    let status = Command::new(&rustc)
-        .args(rustc_args)
-        .env_remove(ENV_WRAPPER_MODE)
-        .env_remove(ENV_CAPTURE_OUT)
-        .status();
-
-    match status {
-        Ok(s) => s.code().unwrap_or(1),
-        Err(err) => {
-            eprintln!(
-                "galv capture wrapper: failed to exec {}: {err}",
-                rustc.display()
-            );
-            1
-        }
     }
 }
 
@@ -170,7 +96,7 @@ fn handle_linker_wrapper() -> i32 {
     code
 }
 
-/// Prepares stable `galv-rustc-shim` and `galv-link-shim` paths under `target/galv/bin/`.
+/// Prepares stable `galv-link-shim` path under `target/galv/bin/`.
 ///
 /// Keeping shim paths stable across runs prevents Cargo from invalidating proc-macro and
 /// build-script fingerprints on every invocation (`CARGO_TARGET_<TRIPLE>_LINKER` is hashed
@@ -197,15 +123,10 @@ pub fn prepare_wrapper_shims(
         exe_canon
     };
 
-    let rustc_shim = bin_dir.join(RUSTC_SHIM_NAME);
     let linker_shim = bin_dir.join(LINKER_SHIM_NAME);
-    create_or_update_shim_atomic(&backing_exe, &rustc_shim)?;
     create_or_update_shim_atomic(&backing_exe, &linker_shim)?;
 
-    Ok(WrapperShims {
-        rustc_shim,
-        linker_shim,
-    })
+    Ok(WrapperShims { linker_shim })
 }
 
 fn create_or_update_shim_atomic(target_exe: &Path, shim_path: &Path) -> Result<(), EngineError> {
@@ -262,28 +183,6 @@ pub fn detect_host_triple() -> Result<String, EngineError> {
     })
 }
 
-/// Strips `--cfg galv_probe` (or `--cfg=galv_probe`) if present; returns `None` otherwise.
-pub fn strip_probe_cfg(args: &[String]) -> Option<Vec<String>> {
-    let mut found = false;
-    let mut out = Vec::with_capacity(args.len());
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--cfg" && args.get(i + 1).map(|s| s.as_str()) == Some(PROBE_CFG_NAME) {
-            found = true;
-            i += 2;
-            continue;
-        }
-        if args[i] == format!("--cfg={PROBE_CFG_NAME}") {
-            found = true;
-            i += 1;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    found.then_some(out)
-}
-
 pub fn extract_linker_output_path(args: &[String]) -> Option<PathBuf> {
     let mut i = 0;
     while i < args.len() {
@@ -301,90 +200,94 @@ pub fn extract_linker_output_path(args: &[String]) -> Option<PathBuf> {
     None
 }
 
-fn is_safe_compiler_env(key: &str) -> bool {
-    if key.starts_with("GALV_") || key == "RUSTC_WRAPPER" || key == "RUSTC_WORKSPACE_WRAPPER" {
-        return false;
-    }
-    key.starts_with("CARGO_")
-        || key.starts_with("RUSTC")
-        || key.starts_with("RUSTFLAGS")
-        || key.starts_with("DYLD_")
-        || key.starts_with("LD_")
-        || key.starts_with("PKG_CONFIG")
-        || key.starts_with("LC_")
-        || matches!(
-            key,
-            "OUT_DIR"
-                | "PATH"
-                | "HOME"
-                | "TMPDIR"
-                | "TEMP"
-                | "TMP"
-                | "SDKROOT"
-                | "DEVELOPER_DIR"
-                | "MACOSX_DEPLOYMENT_TARGET"
-                | "CC"
-                | "CXX"
-                | "AR"
-                | "TARGET"
-                | "HOST"
-                | "OPT_LEVEL"
-                | "DEBUG"
-                | "PROFILE"
-                | "NUM_JOBS"
-                | "LANG"
-                | "RUSTUP_TOOLCHAIN"
-                | "RUSTUP_HOME"
-                | "RUST_BACKTRACE"
-        )
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)
-}
-
 pub const PROBE_PRINT_ARG: &str = "--print=crate-name";
 
-/// Parses the `Running \`[KEY=VAL ...] rustc ... --print=crate-name\`` line emitted by
-/// `cargo rustc -vv -- --print=crate-name`.
+/// Extracts every `Running \`...\`` command payload from `cargo -vv` stderr.
 ///
-/// Using `-vv -- --print=crate-name` captures Cargo's exact resolved `--extern`, `-L`, `--cfg`,
-/// and `CARGO_*` / `OUT_DIR` env vars in ~200 ms with zero `RUSTC_WRAPPER` /
-/// `RUSTC_WORKSPACE_WRAPPER` fingerprint invalidation across sibling workspace crates,
-/// and never writes secrets or capture files to disk.
-pub fn parse_cargo_vv_rustc_line(stderr: &str, cwd: &Path) -> Option<CapturedRustcInvocation> {
-    let mut matched_cmd: Option<&str> = None;
-    for line in stderr.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("Running `") else {
-            continue;
-        };
-        let Some(inner) = rest.strip_suffix('`') else {
-            continue;
-        };
-        if inner.contains(PROBE_PRINT_ARG) {
-            matched_cmd = Some(inner);
+/// Scans across newlines while respecting single- and double-quoted strings so multi-line
+/// `CARGO_PKG_DESCRIPTION` values (including embedded backticks like `` `tokio` ``) never
+/// truncate or drop a `rustc` invocation.
+pub fn extract_running_blocks(stderr: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let bytes = stderr.as_bytes();
+    let needle = b"Running `";
+    let mut i = 0;
+
+    while i + needle.len() <= bytes.len() {
+        let at_line_boundary = i == 0 || bytes[i - 1] == b'\n' || bytes[i - 1] == b' ';
+        if at_line_boundary && &bytes[i..i + needle.len()] == needle {
+            let start = i + needle.len();
+            let mut j = start;
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut found_end = None;
+
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_single {
+                    if b == b'\'' {
+                        in_single = false;
+                    }
+                    j += 1;
+                } else if in_double {
+                    if b == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_double = false;
+                    }
+                    j += 1;
+                } else {
+                    match b {
+                        b'\'' => {
+                            in_single = true;
+                            j += 1;
+                        }
+                        b'"' => {
+                            in_double = true;
+                            j += 1;
+                        }
+                        b'\\' if j + 1 < bytes.len() => {
+                            j += 2;
+                        }
+                        b'`' => {
+                            found_end = Some(j);
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+            }
+
+            if let Some(end) = found_end {
+                blocks.push(&stderr[start..end]);
+                i = end + 1;
+                continue;
+            }
         }
+        i += 1;
     }
 
-    let tokens = shell_split(matched_cmd?)?;
+    blocks
+}
+
+/// Parses one raw `Running \`...\`` payload into a [`CapturedRustcInvocation`].
+fn parse_running_block(inner: &str, cwd: &Path) -> Option<CapturedRustcInvocation> {
+    let tokens = shell_split(inner)?;
     let mut env_map = BTreeMap::new();
     let mut idx = 0;
 
     // Leading `KEY=VALUE` assignments emitted by `cargo -vv`.
+    // Cargo's `CARGO_BIN_EXE_<bin-name>` preserves hyphens in binary names, so `-` is valid
+    // after the first character.
     while idx < tokens.len() {
         let tok = &tokens[idx];
         if let Some((k, v)) = tok.split_once('=')
             && !k.is_empty()
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !k.starts_with('-')
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
             env_map.insert(k.to_string(), v.to_string());
             idx += 1;
@@ -407,6 +310,40 @@ pub fn parse_cargo_vv_rustc_line(stderr: &str, cwd: &Path) -> Option<CapturedRus
         env: env_map,
         cwd: cwd.to_path_buf(),
     })
+}
+
+/// Parses the `Running \`[KEY=VAL ...] rustc ... --print=crate-name\`` block emitted by
+/// `cargo rustc -vv -- --print=crate-name`.
+pub fn parse_cargo_vv_rustc_line(stderr: &str, cwd: &Path) -> Option<CapturedRustcInvocation> {
+    let matched = extract_running_blocks(stderr)
+        .into_iter()
+        .rfind(|inner| inner.contains(PROBE_PRINT_ARG))?;
+    parse_running_block(matched, cwd)
+}
+
+/// Parses every `Running \`... rustc ...\`` invocation emitted by a multi-package
+/// `cargo test --no-run -vv` build, used to capture workspace-unified compiler flags.
+pub fn parse_all_cargo_vv_rustc_invocations(
+    stderr: &str,
+    cwd: &Path,
+) -> Vec<CapturedRustcInvocation> {
+    extract_running_blocks(stderr)
+        .into_iter()
+        .filter_map(|inner| parse_running_block(inner, cwd))
+        .filter(|cap| {
+            cap.rustc
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == "rustc" || name == "rustc.exe")
+        })
+        .collect()
+}
+
+/// Returns the `--crate-name <name>` argument from a captured `rustc` invocation, if present.
+pub fn captured_crate_name(cap: &CapturedRustcInvocation) -> Option<&str> {
+    cap.args
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--crate-name").then_some(pair[1].as_str()))
 }
 
 /// POSIX single/double-quote tokenizer matching Cargo's `shell_escape` formatting in `-vv` output.
@@ -509,24 +446,25 @@ mod tests {
     }
 
     #[test]
-    fn strips_probe_cfg_in_both_forms() {
-        let a = vec![
-            "--crate-name".into(),
-            "foo".into(),
-            "--cfg".into(),
-            "galv_probe".into(),
-            "--test".into(),
-        ];
+    fn parses_multiline_description_with_backticks_and_hyphenated_bin_exe() {
+        let stderr = "   Compiling tokio-stream v0.1.19\n\
+     Running `CARGO=/usr/bin/cargo CARGO_BIN_EXE_test-cat=/tmp/test-cat CARGO_PKG_DESCRIPTION='Utilities to work with `Stream` and `tokio`.\n' CARGO_PKG_NAME=tokio-stream rustc --crate-name async_send_sync --edition=2021 tokio-stream/tests/async_send_sync.rs --test --print=crate-name`\n\
+    Finished `dev` profile in 0.5s\n";
+
+        let cap = parse_cargo_vv_rustc_line(stderr, Path::new("/repo")).expect("parsed multiline");
+        assert_eq!(cap.rustc, PathBuf::from("rustc"));
         assert_eq!(
-            strip_probe_cfg(&a),
-            Some(vec!["--crate-name".into(), "foo".into(), "--test".into()])
+            cap.env.get("CARGO_BIN_EXE_test-cat").map(String::as_str),
+            Some("/tmp/test-cat")
         );
+        assert_eq!(
+            cap.env.get("CARGO_PKG_DESCRIPTION").map(String::as_str),
+            Some("Utilities to work with `Stream` and `tokio`.\n")
+        );
+        assert_eq!(captured_crate_name(&cap), Some("async_send_sync"));
 
-        let b = vec!["--cfg=galv_probe".into(), "--test".into()];
-        assert_eq!(strip_probe_cfg(&b), Some(vec!["--test".into()]));
-
-        let c = vec!["--cfg".into(), "feature=\"x\"".into()];
-        assert_eq!(strip_probe_cfg(&c), None);
+        let all = parse_all_cargo_vv_rustc_invocations(stderr, Path::new("/repo"));
+        assert_eq!(all.len(), 1);
     }
 
     #[test]
@@ -555,14 +493,5 @@ mod tests {
             linker_env_var_name("aarch64-apple-darwin"),
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"
         );
-    }
-
-    #[test]
-    fn safe_compiler_env_excludes_secrets_and_wrappers() {
-        assert!(is_safe_compiler_env("CARGO_MANIFEST_DIR"));
-        assert!(is_safe_compiler_env("OUT_DIR"));
-        assert!(!is_safe_compiler_env("AWS_SECRET_ACCESS_KEY"));
-        assert!(!is_safe_compiler_env("GITHUB_TOKEN"));
-        assert!(!is_safe_compiler_env("RUSTC_WORKSPACE_WRAPPER"));
     }
 }
