@@ -15,8 +15,8 @@ use galv_core::{
 };
 
 use crate::{
-    EngineError, EngineOptions,
-    linker_timer::{WrapperShims, apply_linker_shim_env, shell_split},
+    EngineError, EngineOptions, ZeroLinkEnv,
+    linker_timer::{WrapperShims, apply_linker_shim_env, apply_zero_link_env, shell_split},
 };
 
 /// A compiled test executable (unit, standalone integration, or pass-synthesised binary)
@@ -127,6 +127,7 @@ pub fn compile_standalone_tests(
     shims: &WrapperShims,
     linker_log: &Path,
     target_dir_override: Option<&Path>,
+    zero_link_env: Option<&ZeroLinkEnv>,
 ) -> Result<Vec<CompiledBinary>, EngineError> {
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -145,6 +146,7 @@ pub fn compile_standalone_tests(
         cmd.arg("--test").arg(&t.name);
     }
     apply_linker_shim_env(&mut cmd, shims, host_triple, Some(linker_log));
+    apply_zero_link_env(&mut cmd, zero_link_env);
 
     let out = cmd.output()?;
     if !out.status.success() {
@@ -251,6 +253,15 @@ pub fn parse_compiled_binaries(
             bin.extra_env.extend(env_map.clone());
         }
     }
+
+    // Match Cargo's deterministic test-unit order (package -> non-integration lib/bin before
+    // integration tests -> target name) instead of parallel compiler completion order.
+    test_bins.sort_by(|a, b| {
+        a.package_name
+            .cmp(&b.package_name)
+            .then_with(|| a.is_integration_test.cmp(&b.is_integration_test))
+            .then_with(|| a.target_name.cmp(&b.target_name))
+    });
 
     test_bins
 }

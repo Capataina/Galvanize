@@ -276,6 +276,7 @@ impl EnginePass for FuseBinsPass {
             .collect();
 
         let opts = &ctx.opts;
+        let workspace_root = ctx.graph.workspace_root.as_path();
         let linker_log = &ctx.linker_log;
         let host_triple = &ctx.host_triple;
         let shims = &ctx.shims;
@@ -398,6 +399,7 @@ impl EnginePass for FuseBinsPass {
                                 shims,
                                 linker_log,
                                 target_dir_override,
+                                zero_link_env,
                             )?;
                             return Ok(PackageBuildOutput {
                                 binaries: standalone,
@@ -416,6 +418,7 @@ impl EnginePass for FuseBinsPass {
 
                         let captured = match resolve_carrier_invocation(
                             opts,
+                            workspace_root,
                             &plan.package,
                             &carrier,
                             pre_captured,
@@ -434,6 +437,7 @@ impl EnginePass for FuseBinsPass {
                                     shims,
                                     linker_log,
                                     target_dir_override,
+                                    zero_link_env,
                                 )?;
                                 for target in plan.fusable.drain(..) {
                                     plan.isolated.push(IsolatedTestTarget {
@@ -563,6 +567,7 @@ impl EnginePass for FuseBinsPass {
                                 shims,
                                 linker_log,
                                 target_dir_override,
+                                zero_link_env,
                             )?;
                             for target in plan.fusable.drain(..) {
                                 plan.isolated.push(IsolatedTestTarget {

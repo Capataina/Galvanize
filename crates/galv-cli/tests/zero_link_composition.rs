@@ -97,4 +97,39 @@ fn zero_link_composes_with_fuse_bins_and_skips_release_profile() {
         "expected kept-static plan headline on --release, got {:?}",
         rel_report.plans
     );
+
+    // 3. Running from an unrelated working directory via `--manifest-path` must STILL fuse
+    //    cleanly (regression test: Cargo executes `rustc` from `workspace_root`, not `opts.cwd`).
+    let external_cwd = tempfile::tempdir().unwrap();
+    let manifest_arg = fixture.path().join("Cargo.toml");
+    let manifest_str = manifest_arg.to_string_lossy().to_string();
+    let ext_out = common::run_galv(
+        external_cwd.path(),
+        &[
+            "test",
+            "--fuse-bins",
+            "--zero-link",
+            "--integration-only",
+            "--manifest-path",
+            &manifest_str,
+            "--json",
+        ],
+    );
+    assert!(
+        ext_out.status.success(),
+        "external-cwd --manifest-path run failed: {}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    let ext_report: RunReport =
+        serde_json::from_slice(&ext_out.stdout).expect("valid external-cwd JSON");
+    assert_eq!(ext_report.counts.passed, 4);
+    assert!(
+        ext_report
+            .plans
+            .iter()
+            .any(|p| p.pass == PassId::FuseBins && p.items_transformed == 4),
+        "expected all 4 integration tests to fuse via --manifest-path without fallback, got plans={:?} notes={:?}",
+        ext_report.plans,
+        ext_report.notes
+    );
 }

@@ -381,8 +381,16 @@ pub fn run_pipeline_in_dir(
     } else {
         let any_lib = !ctx.opts.integration_only && selected_refs.iter().any(|p| p.has_lib());
         let any_bins = selected_refs.iter().any(|p| p.has_bins());
-        let any_examples =
-            !ctx.opts.integration_only && selected_refs.iter().any(|p| p.has_examples());
+        let mut wanted_examples: BTreeSet<String> = BTreeSet::new();
+        if !ctx.opts.integration_only {
+            for pkg in &selected_refs {
+                for target in pkg.testable_examples() {
+                    if target_features_satisfied(pkg, target, &ctx.opts) {
+                        wanted_examples.insert(target.name.clone());
+                    }
+                }
+            }
+        }
 
         // Enumerate every integration test target that Cargo should build directly:
         // - all eligible tests on unclaimed packages
@@ -404,7 +412,7 @@ pub fn run_pipeline_in_dir(
             }
         }
 
-        if any_lib || any_bins || any_examples || !wanted_tests.is_empty() {
+        if any_lib || any_bins || !wanted_examples.is_empty() || !wanted_tests.is_empty() {
             let need_vv_capture = !ctx.carrier_targets.is_empty();
             let mut cmd = cargo_base_cmd(&ctx.opts, "test", ctx.target_dir_override.as_deref());
             cmd.arg("--no-run").arg("--message-format=json");
@@ -418,8 +426,8 @@ pub fn run_pipeline_in_dir(
             if any_bins {
                 cmd.arg("--bins");
             }
-            if any_examples {
-                cmd.arg("--examples");
+            for example_name in &wanted_examples {
+                cmd.arg("--example").arg(example_name);
             }
             for test_name in &wanted_tests {
                 cmd.arg("--test").arg(test_name);
@@ -452,7 +460,10 @@ pub fn run_pipeline_in_dir(
 
             if need_vv_capture {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let invocations = parse_all_cargo_vv_rustc_invocations(&stderr, &ctx.opts.cwd);
+                // Cargo always executes `rustc` with `workspace_root` as its working directory
+                // (even when `galv` is invoked from a subdirectory or via `--manifest-path`).
+                let invocations =
+                    parse_all_cargo_vv_rustc_invocations(&stderr, &ctx.graph.workspace_root);
                 capture_and_cache_carriers(&mut ctx, &invocations);
             }
         }
@@ -483,7 +494,8 @@ pub fn run_pipeline_in_dir(
         pass.transform_execution(&mut ctx, &mut all_binaries)?;
     }
 
-    // Stage 4: Execute all test binaries in parallel (+ doctests unless --integration-only or --no-run).
+    // Stage 4: Execute all test binaries serially (matching `cargo test` and `run_vanilla_baseline`
+    // so build/link passes never claim hidden concurrency wins before Pass #3 `--stream`).
     // Layer 2 fail-closed safety: if any fused shard exits non-zero (hidden library process-global
     // singleton collision or abort), re-verify that shard's targets standalone so fusion never
     // produces a false failure or drops tests on abort (0ms overhead when all shards pass).
@@ -500,17 +512,14 @@ pub fn run_pipeline_in_dir(
             resolve_target_runner(&ctx.opts.cwd, &ctx.graph.workspace_root, &ctx.host_triple);
         ctx.progress.on_event(ProgressEvent::Stage {
             phase: "run",
-            detail: format!(
-                "running {} test binary(ies) in parallel",
-                all_binaries.len()
-            ),
+            detail: format!("running {} test binary(ies) serially", all_binaries.len()),
         });
         let mut per_bin = execute_binaries_per_item(
             &all_binaries,
             &ctx.opts.test_args,
             &target_tmpdir,
             runner.as_deref(),
-            true,
+            false,
             ctx.progress.as_ref(),
         )?;
 
@@ -573,6 +582,7 @@ pub fn run_pipeline_in_dir(
                 &ctx.shims,
                 &ctx.linker_log,
                 ctx.target_dir_override.as_deref(),
+                ctx.zero_link_env.as_ref(),
             ) && let Ok((s_counts, s_ids, s_exit, s_fail)) = execute_binaries(
                 &standalone_bins,
                 &ctx.opts.test_args,
@@ -668,17 +678,20 @@ pub fn run_pipeline_in_dir(
         let summary = ZeroLinkSummary::from_events(&events);
         // Account honestly for newly written dep-bundle `.dylib`/`.so` bytes on cold builds.
         bytes_written = bytes_written
-            .saturating_add(summary.ext_bundle_bytes)
-            .saturating_add(summary.ws_bundle_bytes);
-        if summary.ext_bundles_built > 0 || summary.ws_bundles_built > 0 || summary.hot_links > 0 {
+            .saturating_add(summary.sysroot_bundle_bytes)
+            .saturating_add(summary.deps_bundle_bytes);
+        if summary.sysroot_bundles_built > 0
+            || summary.deps_bundles_built > 0
+            || summary.hot_links > 0
+        {
             ctx.progress.on_event(ProgressEvent::PhaseSummary {
                 phase: "zero-link",
                 detail: format!(
-                    "{} hot link(s) (avg {}ms) · {} ext / {} ws bundle(s) built · {} fallback(s)",
+                    "{} hot link(s) (avg {}ms) · {} sysroot / {} deps bundle(s) built · {} fallback(s)",
                     summary.hot_links,
                     summary.avg_hot_link_ms(),
-                    summary.ext_bundles_built,
-                    summary.ws_bundles_built,
+                    summary.sysroot_bundles_built,
+                    summary.deps_bundles_built,
                     summary.fallbacks,
                 ),
             });

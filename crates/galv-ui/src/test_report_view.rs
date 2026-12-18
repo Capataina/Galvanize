@@ -366,23 +366,23 @@ fn append_plans_section(
 }
 
 fn append_zero_link_lines(lines: &mut Vec<String>, zl: &ZeroLinkSummary, p: &Palette) {
-    let total_built = zl.ext_bundles_built + zl.ws_bundles_built;
+    let total_built = zl.sysroot_bundles_built + zl.deps_bundles_built;
     let headline = if total_built > 0 {
         let mut parts = Vec::new();
-        if zl.ext_bundles_built > 0 {
+        if zl.sysroot_bundles_built > 0 {
             parts.push(format!(
-                "{} ext {} in {}",
-                zl.ext_bundles_built,
-                format_bytes(zl.ext_bundle_bytes),
-                format_duration_ms(zl.ext_bundle_build_ms)
+                "{} sysroot {} in {}",
+                zl.sysroot_bundles_built,
+                format_bytes(zl.sysroot_bundle_bytes),
+                format_duration_ms(zl.sysroot_bundle_build_ms)
             ));
         }
-        if zl.ws_bundles_built > 0 {
+        if zl.deps_bundles_built > 0 {
             parts.push(format!(
-                "{} ws {} in {}",
-                zl.ws_bundles_built,
-                format_bytes(zl.ws_bundle_bytes),
-                format_duration_ms(zl.ws_bundle_build_ms)
+                "{} deps {} in {}",
+                zl.deps_bundles_built,
+                format_bytes(zl.deps_bundle_bytes),
+                format_duration_ms(zl.deps_bundle_build_ms)
             ));
         }
         format!(
@@ -392,8 +392,8 @@ fn append_zero_link_lines(lines: &mut Vec<String>, zl: &ZeroLinkSummary, p: &Pal
         )
     } else {
         format!(
-            "0 bundles built · 100% cache hit ({} ext / {} ws hits)",
-            zl.ext_cache_hits, zl.ws_cache_hits
+            "0 bundles built · 100% cache hit ({} sysroot / {} deps hits)",
+            zl.sysroot_cache_hits, zl.deps_cache_hits
         )
     };
     lines.push(format!(
@@ -416,12 +416,12 @@ fn append_zero_link_lines(lines: &mut Vec<String>, zl: &ZeroLinkSummary, p: &Pal
         "           {} {}",
         p.dim("└"),
         p.dim(&format!(
-            "{} hot link{} (avg {} · {} ext / {} ws hits) · {fb_text}",
+            "{} hot link{} (avg {} · {} sysroot / {} deps hits) · {fb_text}",
             zl.hot_links,
             if zl.hot_links == 1 { "" } else { "s" },
             format_duration_ms(zl.avg_hot_link_ms()),
-            zl.ext_cache_hits,
-            zl.ws_cache_hits
+            zl.sysroot_cache_hits,
+            zl.deps_cache_hits
         ))
     ));
 }

@@ -19,6 +19,13 @@ pub struct WorkspaceGraph {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PackageDep {
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackageInfo {
     pub id: String,
     pub name: String,
@@ -29,6 +36,8 @@ pub struct PackageInfo {
     pub targets: Vec<TargetInfo>,
     #[serde(default)]
     pub features: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub dependencies: Vec<PackageDep>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,8 +101,7 @@ impl WorkspaceGraph {
     }
 
     /// Normalized Rust crate identifiers (`-` → `_`) for all workspace member packages and
-    /// their library targets, used by `--zero-link` to partition external third-party `.rlib`s
-    /// (Tier 1) from mutable workspace `.rlib`s (Tier 2).
+    /// their library targets.
     pub fn workspace_crate_names(&self) -> HashSet<String> {
         let member_set: HashSet<&str> = self.workspace_members.iter().map(String::as_str).collect();
         let mut names = HashSet::new();
@@ -101,18 +109,56 @@ impl WorkspaceGraph {
             if !member_set.contains(pkg.id.as_str()) {
                 continue;
             }
-            names.insert(pkg.name.replace('-', "_"));
-            for target in &pkg.targets {
-                if target.kind.iter().any(|k| {
-                    matches!(
-                        k.as_str(),
-                        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
-                    )
-                }) {
-                    names.insert(target.name.replace('-', "_"));
+            collect_package_crate_names(pkg, &mut names);
+        }
+        names
+    }
+
+    /// Computes the upward closure in the workspace dependency DAG starting from `selected`:
+    /// every selected package plus any workspace member that transitively depends on a selected
+    /// package. Keeping this upward-closed set on `hot_args` guarantees that the complementary
+    /// `deps` bundle (third-party crates + non-selected upstream workspace crates like `burn-tensor`)
+    /// is 100% downward-closed and never invalidated when editing a selected crate.
+    pub fn hot_crate_names(&self, selected: &[PackageInfo]) -> HashSet<String> {
+        let member_set: HashSet<&str> = self.workspace_members.iter().map(String::as_str).collect();
+        let members: Vec<&PackageInfo> = self
+            .packages
+            .iter()
+            .filter(|p| member_set.contains(p.id.as_str()))
+            .collect();
+
+        // Build reverse workspace edges: dep_pkg_name -> dependent workspace packages.
+        let mut dependents: BTreeMap<&str, Vec<&PackageInfo>> = BTreeMap::new();
+        for pkg in &members {
+            for dep in &pkg.dependencies {
+                if dep.path.is_some() || members.iter().any(|m| m.name == dep.name) {
+                    dependents.entry(dep.name.as_str()).or_default().push(pkg);
                 }
             }
         }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut names = HashSet::new();
+
+        for pkg in selected {
+            if visited.insert(pkg.name.clone()) {
+                collect_package_crate_names(pkg, &mut names);
+                queue.push_back(pkg.name.clone());
+            }
+        }
+
+        while let Some(cur_name) = queue.pop_front() {
+            if let Some(rev_deps) = dependents.get(cur_name.as_str()) {
+                for dep_pkg in rev_deps {
+                    if visited.insert(dep_pkg.name.clone()) {
+                        collect_package_crate_names(dep_pkg, &mut names);
+                        queue.push_back(dep_pkg.name.clone());
+                    }
+                }
+            }
+        }
+
         names
     }
 
@@ -337,6 +383,20 @@ impl PackageInfo {
     }
 }
 
+fn collect_package_crate_names(pkg: &PackageInfo, names: &mut HashSet<String>) {
+    names.insert(pkg.name.replace('-', "_"));
+    for target in &pkg.targets {
+        if target.kind.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
+            )
+        }) {
+            names.insert(target.name.replace('-', "_"));
+        }
+    }
+}
+
 /// Simple `*` / `?` glob matcher matching Cargo's `--exclude` package pattern semantics.
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
@@ -409,5 +469,55 @@ mod tests {
         assert!(tests[0].test);
         assert!(!tests[1].test);
         assert_eq!(tests[1].required_features, vec!["extra"]);
+    }
+
+    #[test]
+    fn hot_crate_names_computes_upward_closure_only() {
+        let json = r#"{
+            "workspace_root": "/repo/ws",
+            "target_directory": "/repo/ws/target",
+            "workspace_members": ["base 0.1.0", "mid 0.1.0", "top 0.1.0"],
+            "workspace_default_members": ["top 0.1.0"],
+            "packages": [
+                {
+                    "id": "base 0.1.0",
+                    "name": "base",
+                    "manifest_path": "/repo/ws/base/Cargo.toml",
+                    "edition": "2024",
+                    "targets": [{"name": "base", "kind": ["lib"], "src_path": "/repo/ws/base/src/lib.rs", "edition": "2024", "test": true}],
+                    "dependencies": []
+                },
+                {
+                    "id": "mid 0.1.0",
+                    "name": "mid",
+                    "manifest_path": "/repo/ws/mid/Cargo.toml",
+                    "edition": "2024",
+                    "targets": [{"name": "mid", "kind": ["lib"], "src_path": "/repo/ws/mid/src/lib.rs", "edition": "2024", "test": true}],
+                    "dependencies": [{"name": "base", "path": "/repo/ws/base"}]
+                },
+                {
+                    "id": "top 0.1.0",
+                    "name": "top",
+                    "manifest_path": "/repo/ws/top/Cargo.toml",
+                    "edition": "2024",
+                    "targets": [{"name": "top", "kind": ["lib"], "src_path": "/repo/ws/top/src/lib.rs", "edition": "2024", "test": true}],
+                    "dependencies": [{"name": "mid", "path": "/repo/ws/mid"}]
+                }
+            ]
+        }"#;
+        let graph = WorkspaceGraph::from_json(json).expect("valid ws json");
+        let selected: Vec<PackageInfo> = graph
+            .selected_packages(&["mid".into()], false)
+            .unwrap()
+            .into_iter()
+            .cloned()
+            .collect();
+        let hot = graph.hot_crate_names(&selected);
+        assert!(hot.contains("mid"));
+        assert!(hot.contains("top"));
+        assert!(
+            !hot.contains("base"),
+            "upstream non-selected workspace dep must go into deps bundle, not hot_args"
+        );
     }
 }

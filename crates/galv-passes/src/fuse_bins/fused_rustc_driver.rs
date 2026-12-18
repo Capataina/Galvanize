@@ -30,8 +30,10 @@ pub struct ShardBuildResult {
 /// Captures exact `rustc` invocation for `carrier` once per package (either reusing
 /// Stage 2's unified multi-package capture or running a zero-link `-vv -- --print=crate-name`
 /// probe for single-package runs).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_carrier_invocation(
     opts: &EngineOptions,
+    workspace_root: &Path,
     pkg: &PackageInfo,
     carrier: &TargetInfo,
     pre_captured: Option<&CapturedRustcInvocation>,
@@ -42,7 +44,15 @@ pub fn resolve_carrier_invocation(
     if let Some(cap) = pre_captured {
         return Ok(cap.clone());
     }
-    capture_carrier_invocation(opts, pkg, carrier, host_triple, shims, target_dir_override)
+    capture_carrier_invocation(
+        opts,
+        workspace_root,
+        pkg,
+        carrier,
+        host_triple,
+        shims,
+        target_dir_override,
+    )
 }
 
 /// Compiles one fused shard (with per-shard `-C incremental` and 1-slot `--emit=dep-info`
@@ -252,6 +262,7 @@ pub fn build_fused_shard_binaries(
                     shims,
                     linker_log,
                     target_dir_override,
+                    zero_link_env,
                 )?;
                 result_bins.extend(standalone_bins);
                 isolated_targets.extend(moved);
@@ -331,6 +342,7 @@ fn find_offending_targets(stderr: &str, fusable: &[TargetInfo]) -> Vec<String> {
 
 fn capture_carrier_invocation(
     opts: &EngineOptions,
+    workspace_root: &Path,
     pkg: &PackageInfo,
     carrier: &TargetInfo,
     host_triple: &str,
@@ -350,7 +362,7 @@ fn capture_carrier_invocation(
     let out = cmd.output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success()
-        && let Some(captured) = parse_cargo_vv_rustc_line(&stderr, &opts.cwd)
+        && let Some(captured) = parse_cargo_vv_rustc_line(&stderr, workspace_root)
     {
         return Ok(captured);
     }

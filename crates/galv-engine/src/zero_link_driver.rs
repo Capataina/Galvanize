@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use galv_core::run_metrics::ZeroLinkEvent;
+use serde::{Deserialize, Serialize};
 
 use crate::artifact_cache::sha256_hex;
 use crate::linker_timer::{ENV_LINKER_LOG, ENV_REAL_LINKER, ENV_WRAPPER_MODE};
@@ -16,6 +17,42 @@ pub const ENV_ZERO_LINK_LOG: &str = "GALV_ZERO_LINK_LOG";
 pub const ENV_ZERO_LINK_WS_CRATES: &str = "GALV_ZERO_LINK_WS_CRATES";
 pub const ENV_ZERO_LINK_EXCLUDE: &str = "GALV_ZERO_LINK_EXCLUDE";
 pub const ENV_ZERO_LINK_MAX_CACHE_MB: &str = "GALV_ZERO_LINK_MAX_CACHE_MB";
+
+const MIN_DEPS_BUNDLE_RLIBS: usize = 4;
+const MIN_DEPS_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+const RESIDUAL_MIN_COVERAGE_PCT: u64 = 60;
+const RESIDUAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderedArg {
+    Hot(String),
+    SysrootRlib(PathBuf),
+    DepsRlib(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlibStamp {
+    pub path: String,
+    pub len: u64,
+    pub mtime_ns: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DepsBundleEntry {
+    bundle_name: String,
+    real_linker: String,
+    dylib_ext: String,
+    sysroot_bundle_name: String,
+    sysroot_rlibs: Vec<RlibStamp>,
+    target_flags: Vec<String>,
+    external_l_dirs: Vec<String>,
+    rlibs: Vec<RlibStamp>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DepsBundleIndex {
+    entries: Vec<DepsBundleEntry>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformLinker {
@@ -56,11 +93,11 @@ pub enum LinkPlan {
     },
     Split {
         output_path: PathBuf,
-        ext_rlibs: Vec<PathBuf>,
-        ws_rlibs: Vec<PathBuf>,
+        sysroot_rlibs: Vec<PathBuf>,
+        deps_rlibs: Vec<PathBuf>,
         target_flags: Vec<String>,
         sys_libs: Vec<String>,
-        hot_args: Vec<String>,
+        ordered_args: Vec<OrderedArg>,
     },
 }
 
@@ -80,7 +117,7 @@ pub fn try_handle_zero_link(
     let dep_dir = PathBuf::from(dep_dir_raw);
     let zl_log = env::var(ENV_ZERO_LINK_LOG).ok().map(PathBuf::from);
 
-    let ws_crates: HashSet<String> = env::var(ENV_ZERO_LINK_WS_CRATES)
+    let hot_crates: HashSet<String> = env::var(ENV_ZERO_LINK_WS_CRATES)
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
@@ -106,7 +143,7 @@ pub fn try_handle_zero_link(
     let plan = classify_invocation(
         &expanded,
         PlatformLinker::current(),
-        &ws_crates,
+        &hot_crates,
         &excluded,
         output_path,
     );
@@ -118,11 +155,11 @@ pub fn try_handle_zero_link(
         }
         LinkPlan::Split {
             output_path,
-            ext_rlibs,
-            ws_rlibs,
+            sysroot_rlibs,
+            deps_rlibs,
             target_flags,
             sys_libs,
-            hot_args,
+            ordered_args,
         } => {
             let platform = PlatformLinker::current();
             match execute_split_link(
@@ -130,11 +167,11 @@ pub fn try_handle_zero_link(
                 platform,
                 &dep_dir,
                 &output_path,
-                &ext_rlibs,
-                &ws_rlibs,
+                &sysroot_rlibs,
+                &deps_rlibs,
                 &target_flags,
                 &sys_libs,
-                &hot_args,
+                &ordered_args,
             ) {
                 Ok(event) => {
                     append_zl_event(zl_log.as_deref(), &event);
@@ -156,90 +193,107 @@ fn execute_split_link(
     platform: PlatformLinker,
     dep_dir: &Path,
     output_path: &Path,
-    ext_rlibs: &[PathBuf],
-    ws_rlibs: &[PathBuf],
+    sysroot_rlibs: &[PathBuf],
+    deps_rlibs: &[PathBuf],
     target_flags: &[String],
     sys_libs: &[String],
-    hot_args: &[String],
+    ordered_args: &[OrderedArg],
 ) -> Result<ZeroLinkEvent, String> {
     fs::create_dir_all(dep_dir).map_err(|e| format!("create dep-bundles dir: {e}"))?;
 
-    // Tier 1: sysroot + third-party `.rlib`s (changes only on Cargo.lock / feature changes).
-    let ext_hash = compute_bundle_hash(
+    // Tier 1: Rust sysroot `.rlib`s (`std`, `test`, `core`, `alloc`, `panic_unwind`, ...).
+    // Stripping crate-specific `-L` build/deps flags ensures every test binary across the
+    // entire workspace shares literally 1 cached `libgalv_sysroot_<hash>` (~2 MB, ~35 ms).
+    let sysroot_sys_libs = filter_sysroot_base_libs(sys_libs);
+    let sysroot_stamps = stamp_rlibs(sysroot_rlibs)?;
+    let sysroot_hash = compute_bundle_hash(
         real_linker,
         platform,
-        "ext",
-        ext_rlibs,
+        "sysroot",
+        &sysroot_stamps,
         target_flags,
-        sys_libs,
+        &sysroot_sys_libs,
         None,
-    )?;
-    let ext_name = format!("libgalv_ext_{ext_hash}.{}", platform.dylib_ext());
-    let ext_path = dep_dir.join(&ext_name);
-    let (ext_built, ext_ms, ext_bytes) = ensure_bundle_built(
+    );
+    let sysroot_name = format!("libgalv_sysroot_{sysroot_hash}.{}", platform.dylib_ext());
+    let sysroot_path = dep_dir.join(&sysroot_name);
+    let (sysroot_built, sysroot_ms, sysroot_bytes) = ensure_bundle_built(
         real_linker,
         platform,
         dep_dir,
-        &ext_path,
-        &ext_name,
-        ext_rlibs,
+        &sysroot_path,
+        &sysroot_name,
+        sysroot_rlibs,
         target_flags,
-        sys_libs,
+        &sysroot_sys_libs,
         None,
     )?;
 
-    // Tier 2 (optional): workspace member `.rlib`s linked against Tier 1.
-    let (ws_path_opt, ws_built, ws_ms, ws_bytes) = if !ws_rlibs.is_empty() {
-        let ws_hash = compute_bundle_hash(
-            real_linker,
-            platform,
-            "ws",
-            ws_rlibs,
-            target_flags,
-            sys_libs,
-            Some(&ext_hash),
-        )?;
-        let ws_name = format!("libgalv_ws_{ws_hash}.{}", platform.dylib_ext());
-        let ws_path = dep_dir.join(&ws_name);
-        let (built, ms, bytes) = ensure_bundle_built(
-            real_linker,
-            platform,
-            dep_dir,
-            &ws_path,
-            &ws_name,
-            ws_rlibs,
-            target_flags,
-            sys_libs,
-            Some(&ext_path),
-        )?;
-        (Some(ws_path), built, ms, bytes)
-    } else {
-        (None, false, 0, 0)
-    };
+    // Tier 2: third-party + non-selected upstream workspace `.rlib`s via superset reuse +
+    // residual hot-linking so multi-target workspaces build ~1 shared `libgalv_deps` bundle
+    // instead of 10-26 fragmented subset copies. Enforces sysroot subset compatibility: if a
+    // reused `deps` bundle needs a superset sysroot (e.g. `libproc_macro` for `syn`), upgrade
+    // `effective_sysroot_path` to that superset sysroot so `dyld`/`ld.so` never misses symbols.
+    let (
+        deps_path_opt,
+        effective_sysroot_path,
+        covered_deps_paths,
+        deps_built,
+        deps_ms,
+        deps_bytes,
+        covered_count,
+    ) = resolve_or_build_deps_bundle(
+        real_linker,
+        platform,
+        dep_dir,
+        &sysroot_name,
+        &sysroot_path,
+        &sysroot_stamps,
+        deps_rlibs,
+        target_flags,
+        sys_libs,
+    )?;
 
-    // Hot executable link: crate's `.rcgu.o` objects + Tier 1 (+ Tier 2 if present).
+    // Assemble hot args preserving exact original `rustc` archive order:
+    // - Drop sysroot `.rlib`s (provided by `libgalv_sysroot`).
+    // - Drop deps `.rlib`s covered by `libgalv_deps`; keep any residual uncovered `.rlib`s
+    //   and all selected/hot workspace `.rlib`s in their exact original position.
+    let mut assembled_hot_args = Vec::with_capacity(ordered_args.len() + 8);
+    for item in ordered_args {
+        match item {
+            OrderedArg::Hot(s) => assembled_hot_args.push(s.clone()),
+            OrderedArg::SysrootRlib(_) => {}
+            OrderedArg::DepsRlib(p) => {
+                let canon = canonical_rlib_key(p);
+                if !covered_deps_paths.contains(&canon) {
+                    assembled_hot_args.push(p.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
     // If the crate defines a custom `#[global_allocator]`, `rustc` marks `___rust_alloc*`
     // as `private external` (Mach-O `N_PEXT`) / `STV_HIDDEN` (ELF) in its `.rcgu.o`.
     // Promote those specific allocator hooks to default external visibility in temporary
-    // `.o` copies so `libgalv_ext` (`libstd`) resolves allocations into the custom allocator.
+    // `.o` copies so `libgalv_sysroot` (`libstd`) resolves allocations into the custom allocator.
     let (mut cmd_args, _patched_obj_guards) =
-        promote_hidden_rust_alloc_symbols(hot_args, platform, dep_dir)?;
+        promote_hidden_rust_alloc_symbols(&assembled_hot_args, platform, dep_dir)?;
     let hot_start = Instant::now();
     match platform {
         PlatformLinker::MacOsMachO => {
-            if let Some(ws_path) = &ws_path_opt {
-                cmd_args.push(ws_path.to_string_lossy().to_string());
+            if let Some(deps_path) = &deps_path_opt {
+                cmd_args.push(deps_path.to_string_lossy().to_string());
             }
-            cmd_args.push(ext_path.to_string_lossy().to_string());
+            cmd_args.push(effective_sysroot_path.to_string_lossy().to_string());
             cmd_args.push(format!("-Wl,-rpath,{}", dep_dir.display()));
             cmd_args.push("-Wl,-export_dynamic".to_string());
         }
         PlatformLinker::LinuxElf => {
             cmd_args.push("-Wl,--no-as-needed".to_string());
-            if let Some(ws_path) = &ws_path_opt {
-                cmd_args.push(ws_path.to_string_lossy().to_string());
+            if let Some(deps_path) = &deps_path_opt {
+                cmd_args.push(deps_path.to_string_lossy().to_string());
             }
-            cmd_args.push(ext_path.to_string_lossy().to_string());
+            cmd_args.push(effective_sysroot_path.to_string_lossy().to_string());
             cmd_args.push(format!("-Wl,-rpath,{}", dep_dir.display()));
             cmd_args.push("-Wl,-export-dynamic".to_string());
         }
@@ -259,17 +313,391 @@ fn execute_split_link(
     // so Cargo-fresh executables referencing `@rpath/libgalv_*.{dylib,so}` never break at launch
     // and advisory lockfiles never suffer inode unlink races.
     Ok(ZeroLinkEvent::HotLink {
-        ext_bundle_built: ext_built,
-        ext_bundle_ms: ext_ms,
-        ext_bundle_bytes: ext_bytes,
-        ext_rlib_count: ext_rlibs.len(),
-        ws_bundle_built: ws_built,
-        ws_bundle_ms: ws_ms,
-        ws_bundle_bytes: ws_bytes,
-        ws_rlib_count: ws_rlibs.len(),
+        sysroot_bundle_built: sysroot_built,
+        sysroot_bundle_ms: sysroot_ms,
+        sysroot_bundle_bytes: sysroot_bytes,
+        sysroot_rlib_count: sysroot_rlibs.len(),
+        deps_bundle_built: deps_built,
+        deps_bundle_ms: deps_ms,
+        deps_bundle_bytes: deps_bytes,
+        deps_rlib_count: covered_count,
         hot_link_ms,
         output_bytes,
     })
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn resolve_or_build_deps_bundle(
+    real_linker: &str,
+    platform: PlatformLinker,
+    dep_dir: &Path,
+    sysroot_name: &str,
+    sysroot_path: &Path,
+    sysroot_stamps: &[RlibStamp],
+    deps_rlibs: &[PathBuf],
+    target_flags: &[String],
+    sys_libs: &[String],
+) -> Result<
+    (
+        Option<PathBuf>,
+        PathBuf,
+        HashSet<String>,
+        bool,
+        u64,
+        u64,
+        usize,
+    ),
+    String,
+> {
+    if deps_rlibs.is_empty() {
+        return Ok((
+            None,
+            sysroot_path.to_path_buf(),
+            HashSet::new(),
+            false,
+            0,
+            0,
+            0,
+        ));
+    }
+
+    let dylib_ext = platform.dylib_ext();
+
+    // Serialize deps-index lookup, rlib stamping, and bundle creation under one lock so
+    // concurrent `rustc` workers never race to build duplicate subset dylibs or publish stale
+    // stamps for a concurrently overwritten `.rlib`.
+    let index_lock = AdvisoryLock::acquire(&dep_dir.join(".deps-index.lock"))?;
+    let stamps = stamp_rlibs(deps_rlibs)?;
+    let total_bytes: u64 = stamps.iter().map(|s| s.len).sum();
+    let external_l_dirs = extract_external_l_dirs(sys_libs);
+    let index_path = dep_dir.join("deps_index.json");
+    let mut index = load_deps_index(&index_path, dep_dir);
+
+    if let Some((bundle_path, chosen_sysroot_path, covered)) = select_reusable_deps_bundle(
+        &index,
+        dep_dir,
+        real_linker,
+        dylib_ext,
+        sysroot_path,
+        sysroot_stamps,
+        target_flags,
+        &external_l_dirs,
+        &stamps,
+        total_bytes,
+    ) {
+        let covered_count = covered.len();
+        drop(index_lock);
+        return Ok((
+            Some(bundle_path),
+            chosen_sysroot_path,
+            covered,
+            false,
+            0,
+            0,
+            covered_count,
+        ));
+    }
+
+    // Do not fragment the cache with tiny <4 MB / <4 rlib bundles; keep those few small
+    // `.rlib`s directly on `hot_args` alongside the shared `sysroot` bundle.
+    if deps_rlibs.len() < MIN_DEPS_BUNDLE_RLIBS || total_bytes < MIN_DEPS_BUNDLE_BYTES {
+        drop(index_lock);
+        return Ok((
+            None,
+            sysroot_path.to_path_buf(),
+            HashSet::new(),
+            false,
+            0,
+            0,
+            0,
+        ));
+    }
+
+    let deps_hash = compute_bundle_hash(
+        real_linker,
+        platform,
+        "deps",
+        &stamps,
+        target_flags,
+        sys_libs,
+        None,
+    );
+    let deps_name = format!("libgalv_deps_{deps_hash}.{dylib_ext}");
+    let deps_path = dep_dir.join(&deps_name);
+    let (built, ms, bytes) = ensure_bundle_built(
+        real_linker,
+        platform,
+        dep_dir,
+        &deps_path,
+        &deps_name,
+        deps_rlibs,
+        target_flags,
+        sys_libs,
+        None,
+    )?;
+
+    if !index.entries.iter().any(|e| e.bundle_name == deps_name) {
+        // Re-verify input stamps after linking before publishing to the shared index so a
+        // concurrent Cargo rebuild can never publish mismatched metadata.
+        let post_stamps = stamp_rlibs(deps_rlibs).unwrap_or_default();
+        if post_stamps == stamps {
+            index.entries.push(DepsBundleEntry {
+                bundle_name: deps_name,
+                real_linker: real_linker.to_string(),
+                dylib_ext: dylib_ext.to_string(),
+                sysroot_bundle_name: sysroot_name.to_string(),
+                sysroot_rlibs: sysroot_stamps.to_vec(),
+                target_flags: target_flags.to_vec(),
+                external_l_dirs,
+                rlibs: stamps.clone(),
+            });
+            save_deps_index(&index_path, dep_dir, &index);
+        }
+    }
+
+    drop(index_lock);
+    let covered: HashSet<String> = stamps.into_iter().map(|s| s.path).collect();
+    let covered_count = covered.len();
+    Ok((
+        Some(deps_path),
+        sysroot_path.to_path_buf(),
+        covered,
+        built,
+        ms,
+        bytes,
+        covered_count,
+    ))
+}
+
+fn is_stamp_subset(sub: &[RlibStamp], sup: &[RlibStamp]) -> bool {
+    let sup_set: HashSet<(&str, u64, u128)> = sup
+        .iter()
+        .map(|r| (r.path.as_str(), r.len, r.mtime_ns))
+        .collect();
+    sub.iter()
+        .all(|r| sup_set.contains(&(r.path.as_str(), r.len, r.mtime_ns)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_reusable_deps_bundle(
+    index: &DepsBundleIndex,
+    dep_dir: &Path,
+    real_linker: &str,
+    dylib_ext: &str,
+    wanted_sysroot_path: &Path,
+    wanted_sysroot_rlibs: &[RlibStamp],
+    target_flags: &[String],
+    external_l_dirs: &[String],
+    wanted: &[RlibStamp],
+    total_bytes: u64,
+) -> Option<(PathBuf, PathBuf, HashSet<String>)> {
+    let mut best: Option<(u64, usize, usize, PathBuf, PathBuf, HashSet<String>)> = None;
+
+    for entry in &index.entries {
+        if entry.real_linker != real_linker
+            || entry.dylib_ext != dylib_ext
+            || entry.target_flags != target_flags
+            || entry.external_l_dirs != external_l_dirs
+        {
+            continue;
+        }
+        let bundle_path = dep_dir.join(&entry.bundle_name);
+        if !bundle_path.is_file() {
+            continue;
+        }
+
+        // Sysroot downward-closure invariant: the linked sysroot must be a superset of BOTH
+        // the invocation's sysroot AND the sysroot required by `entry` (e.g. `libproc_macro`).
+        let chosen_sysroot_path = if is_stamp_subset(&entry.sysroot_rlibs, wanted_sysroot_rlibs) {
+            wanted_sysroot_path.to_path_buf()
+        } else if is_stamp_subset(wanted_sysroot_rlibs, &entry.sysroot_rlibs) {
+            let entry_sysroot_path = dep_dir.join(&entry.sysroot_bundle_name);
+            if !entry_sysroot_path.is_file() {
+                continue;
+            }
+            entry_sysroot_path
+        } else {
+            continue;
+        };
+
+        let entry_set: HashSet<(&str, u64, u128)> = entry
+            .rlibs
+            .iter()
+            .map(|r| (r.path.as_str(), r.len, r.mtime_ns))
+            .collect();
+
+        let mut covered_bytes = 0u64;
+        let mut residual_count = 0usize;
+        let mut covered_paths = HashSet::with_capacity(wanted.len());
+        for w in wanted {
+            if entry_set.contains(&(w.path.as_str(), w.len, w.mtime_ns)) {
+                covered_bytes += w.len;
+                covered_paths.insert(w.path.clone());
+            } else {
+                residual_count += 1;
+            }
+        }
+
+        let residual_bytes = total_bytes.saturating_sub(covered_bytes);
+        let is_exact_or_superset = residual_count == 0;
+        let is_high_overlap_residual = covered_bytes > 0
+            && total_bytes > 0
+            && (covered_bytes.saturating_mul(100) >= total_bytes.saturating_mul(75)
+                || (covered_bytes.saturating_mul(100)
+                    >= total_bytes.saturating_mul(RESIDUAL_MIN_COVERAGE_PCT)
+                    && residual_bytes <= RESIDUAL_MAX_BYTES));
+
+        if !is_exact_or_superset && !is_high_overlap_residual {
+            continue;
+        }
+
+        let replace = match &best {
+            None => true,
+            Some((best_cov, best_res, best_size, _, _, _)) => {
+                (
+                    covered_bytes,
+                    usize::MAX - residual_count,
+                    usize::MAX - entry.rlibs.len(),
+                ) > (*best_cov, usize::MAX - *best_res, usize::MAX - *best_size)
+            }
+        };
+        if replace {
+            best = Some((
+                covered_bytes,
+                residual_count,
+                entry.rlibs.len(),
+                bundle_path,
+                chosen_sysroot_path,
+                covered_paths,
+            ));
+        }
+    }
+
+    best.map(|(_, _, _, path, sysroot, covered)| (path, sysroot, covered))
+}
+
+fn load_deps_index(index_path: &Path, dep_dir: &Path) -> DepsBundleIndex {
+    let Ok(raw) = fs::read_to_string(index_path) else {
+        return DepsBundleIndex::default();
+    };
+    let mut idx: DepsBundleIndex = serde_json::from_str(&raw).unwrap_or_default();
+    idx.entries
+        .retain(|e| dep_dir.join(&e.bundle_name).is_file());
+    idx
+}
+
+fn save_deps_index(index_path: &Path, dep_dir: &Path, index: &DepsBundleIndex) {
+    if let Ok(bytes) = serde_json::to_vec(index) {
+        let tmp = dep_dir.join(format!(".deps-index-{}.tmp", std::process::id()));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, index_path);
+        }
+    }
+}
+
+fn canonical_rlib_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn stamp_rlibs(rlibs: &[PathBuf]) -> Result<Vec<RlibStamp>, String> {
+    let mut stamped = Vec::with_capacity(rlibs.len());
+    for rlib in rlibs {
+        let canon = fs::canonicalize(rlib).unwrap_or_else(|_| rlib.clone());
+        let meta =
+            fs::metadata(&canon).map_err(|e| format!("stat rlib {}: {e}", canon.display()))?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        stamped.push(RlibStamp {
+            path: canon.to_string_lossy().to_string(),
+            len: meta.len(),
+            mtime_ns,
+        });
+    }
+    stamped.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    stamped.dedup_by(|a, b| a.path == b.path);
+    Ok(stamped)
+}
+
+fn is_sysroot_rlib(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains("/lib/rustlib/") || s.contains("\\lib\\rustlib\\")
+}
+
+/// Keeps only OS base libraries for `libgalv_sysroot` so crate-specific `-L build/*/out` or
+/// `-l <native>` flags never split the single shared sysroot bundle across workspace targets.
+fn filter_sysroot_base_libs(sys_libs: &[String]) -> Vec<String> {
+    const BASE_OS_LIBS: &[&str] = &[
+        "System", "c", "m", "dl", "rt", "pthread", "util", "gcc_s", "unwind", "iconv", "resolv",
+        "objc",
+    ];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sys_libs.len() {
+        let arg = &sys_libs[i];
+        if arg == "-pthread" {
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "-l" {
+            if let Some(lib) = sys_libs.get(i + 1) {
+                if BASE_OS_LIBS.contains(&lib.as_str()) {
+                    out.push(arg.clone());
+                    out.push(lib.clone());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(lib) = arg.strip_prefix("-l") {
+            if BASE_OS_LIBS.contains(&lib) {
+                out.push(arg.clone());
+            }
+        } else if arg == "-L" || arg == "-F" || arg == "-framework" || arg == "-weak_framework" {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts ordered non-ephemeral `-L` and `-F` framework search directories outside Cargo's
+/// `*/deps` and `*/build/*/out` trees (e.g. external vendor/SDK overrides) so SDK/framework
+/// overrides never collide across reused bundles while per-crate Cargo build dirs compose cleanly.
+fn extract_external_l_dirs(sys_libs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sys_libs.len() {
+        let arg = &sys_libs[i];
+        let entry_opt = if arg == "-L" || arg == "-F" {
+            let flag = arg.as_str();
+            i += 1;
+            sys_libs.get(i).map(|dir| (flag, dir.as_str()))
+        } else if let Some(dir) = arg.strip_prefix("-L") {
+            Some(("-L", dir))
+        } else {
+            arg.strip_prefix("-F").map(|dir| ("-F", dir))
+        };
+        if let Some((flag, dir)) = entry_opt {
+            let trimmed = dir.trim();
+            let is_cargo_target_dir = trimmed.ends_with("/deps")
+                || trimmed.contains("/build/")
+                || trimmed.contains("/lib/rustlib/");
+            if !trimmed.is_empty() && !is_ephemeral_rustc_temp_dir(trimmed) && !is_cargo_target_dir
+            {
+                out.push(format!("{flag}:{trimmed}"));
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -473,12 +901,13 @@ pub fn parse_response_file(content: &str) -> Vec<String> {
 }
 
 /// Pure classifier deciding whether a linker invocation is eligible for 2-tier `--zero-link`
-/// splitting and partitioning arguments into Tier 1 (`ext_rlibs`), Tier 2 (`ws_rlibs`),
-/// `target_flags`, `sys_libs`, and `hot_args`.
+/// splitting and partitioning arguments into Tier 1 (`sysroot_rlibs`), Tier 2 (`deps_rlibs`),
+/// `target_flags`, `sys_libs`, and exact-order `ordered_args` (keeping selected/hot workspace
+/// crates and C archives in place).
 pub fn classify_invocation(
     expanded_args: &[String],
     platform: PlatformLinker,
-    ws_crates: &HashSet<String>,
+    hot_crates: &HashSet<String>,
     excluded_crates: &HashSet<String>,
     output_hint: Option<&Path>,
 ) -> LinkPlan {
@@ -568,11 +997,11 @@ pub fn classify_invocation(
         }
     }
 
-    let mut ext_rlibs = Vec::new();
-    let mut ws_rlibs = Vec::new();
+    let mut sysroot_rlibs = Vec::new();
+    let mut deps_rlibs = Vec::new();
     let mut target_flags = Vec::new();
     let mut sys_libs = Vec::new();
-    let mut hot_args = Vec::with_capacity(expanded_args.len());
+    let mut ordered_args = Vec::with_capacity(expanded_args.len());
 
     let mut i = 0;
     while i < expanded_args.len() {
@@ -584,10 +1013,10 @@ pub fn classify_invocation(
             "-arch" | "-target" | "-isysroot" | "-syslibroot"
         ) {
             target_flags.push(arg.clone());
-            hot_args.push(arg.clone());
+            ordered_args.push(OrderedArg::Hot(arg.clone()));
             if let Some(val) = expanded_args.get(i + 1) {
                 target_flags.push(val.clone());
-                hot_args.push(val.clone());
+                ordered_args.push(OrderedArg::Hot(val.clone()));
                 i += 2;
                 continue;
             }
@@ -595,12 +1024,15 @@ pub fn classify_invocation(
             continue;
         }
 
-        if arg == "-framework" || arg == "-weak_framework" {
+        if matches!(
+            arg.as_str(),
+            "-framework" | "-weak_framework" | "-L" | "-l" | "-F"
+        ) {
             sys_libs.push(arg.clone());
-            hot_args.push(arg.clone());
+            ordered_args.push(OrderedArg::Hot(arg.clone()));
             if let Some(val) = expanded_args.get(i + 1) {
                 sys_libs.push(val.clone());
-                hot_args.push(val.clone());
+                ordered_args.push(OrderedArg::Hot(val.clone()));
                 i += 2;
                 continue;
             }
@@ -609,9 +1041,9 @@ pub fn classify_invocation(
         }
 
         if arg == "-o" {
-            hot_args.push(arg.clone());
+            ordered_args.push(OrderedArg::Hot(arg.clone()));
             if let Some(val) = expanded_args.get(i + 1) {
-                hot_args.push(val.clone());
+                ordered_args.push(OrderedArg::Hot(val.clone()));
                 i += 2;
                 continue;
             }
@@ -622,18 +1054,26 @@ pub fn classify_invocation(
         if arg.ends_with(".rlib") && !arg.starts_with('-') {
             let rlib_path = PathBuf::from(arg);
             let crate_name = rlib_crate_name(&rlib_path);
-            if crate_name.as_deref() == Some("linkme") {
+            if matches!(crate_name.as_deref(), Some("linkme" | "ctor" | "inventory")) {
                 return LinkPlan::PassThrough {
-                    reason: "linkme distributed linker sections".to_string(),
+                    reason: format!(
+                        "{} distributed/constructor linker sections",
+                        crate_name.as_deref().unwrap_or("ctor")
+                    ),
                 };
             }
-            if crate_name
+            if is_sysroot_rlib(&rlib_path) {
+                sysroot_rlibs.push(rlib_path.clone());
+                ordered_args.push(OrderedArg::SysrootRlib(rlib_path));
+            } else if crate_name
                 .as_deref()
-                .is_some_and(|name| ws_crates.contains(name))
+                .is_some_and(|name| hot_crates.contains(name))
+                && !is_registry_rlib(&rlib_path)
             {
-                ws_rlibs.push(rlib_path);
+                ordered_args.push(OrderedArg::Hot(arg.clone()));
             } else {
-                ext_rlibs.push(rlib_path);
+                deps_rlibs.push(rlib_path.clone());
+                ordered_args.push(OrderedArg::DepsRlib(rlib_path));
             }
             i += 1;
             continue;
@@ -644,7 +1084,7 @@ pub fn classify_invocation(
             || matches!(arg.as_str(), "-m64" | "-m32" | "-nodefaultlibs")
         {
             target_flags.push(arg.clone());
-            hot_args.push(arg.clone());
+            ordered_args.push(OrderedArg::Hot(arg.clone()));
             i += 1;
             continue;
         }
@@ -656,29 +1096,59 @@ pub fn classify_invocation(
             || arg == "-pthread"
         {
             sys_libs.push(arg.clone());
-            hot_args.push(arg.clone());
+            ordered_args.push(OrderedArg::Hot(arg.clone()));
             i += 1;
             continue;
         }
 
-        hot_args.push(arg.clone());
+        ordered_args.push(OrderedArg::Hot(arg.clone()));
         i += 1;
     }
 
-    if ext_rlibs.len() < 2 {
+    if sysroot_rlibs.is_empty() || sysroot_rlibs.len() + deps_rlibs.len() < 2 {
         return LinkPlan::PassThrough {
-            reason: "fewer than 2 external rlibs".to_string(),
+            reason: "fewer than 2 bundleable rlibs".to_string(),
         };
     }
 
     LinkPlan::Split {
         output_path: out_path,
-        ext_rlibs,
-        ws_rlibs,
+        sysroot_rlibs,
+        deps_rlibs,
         target_flags,
         sys_libs,
-        hot_args,
+        ordered_args,
     }
+}
+
+/// Detects whether `deps/lib<crate>-<hash>.rlib` was compiled from a Cargo registry/git source
+/// rather than the local workspace by inspecting the first 512 bytes of its sibling `<crate>-<hash>.d`
+/// dep-info file. Prevents a `crates.io` duplicate of a workspace crate (e.g. `trybuild` →
+/// `serde_json`) from being misclassified onto `hot_args` and breaking bundle downward-closure.
+fn is_registry_rlib(rlib_path: &Path) -> bool {
+    let Some(fname) = rlib_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = fname
+        .strip_prefix("lib")
+        .and_then(|s| s.strip_suffix(".rlib"))
+    else {
+        return false;
+    };
+    let dep_info_path = rlib_path.with_file_name(format!("{stem}.d"));
+    let Ok(mut file) = File::open(dep_info_path) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("/.cargo/registry/")
+        || head.contains("/.cargo/git/")
+        || head.contains("\\.cargo\\registry\\")
+        || head.contains("\\.cargo\\git\\")
+        || head.contains("/cargo/registry/")
 }
 
 /// Extracts normalized crate name from `lib<crate>-<hash>.rlib` or `lib<crate>.rlib`.
@@ -715,12 +1185,12 @@ fn compute_bundle_hash(
     real_linker: &str,
     platform: PlatformLinker,
     tier: &str,
-    rlibs: &[PathBuf],
+    stamps: &[RlibStamp],
     target_flags: &[String],
     sys_libs: &[String],
     parent_hash: Option<&str>,
-) -> Result<String, String> {
-    let mut buf = Vec::with_capacity(rlibs.len() * 96);
+) -> String {
+    let mut buf = Vec::with_capacity(stamps.len() * 96);
     buf.extend_from_slice(real_linker.as_bytes());
     buf.push(0);
     buf.extend_from_slice(tier.as_bytes());
@@ -742,12 +1212,22 @@ fn compute_bundle_hash(
     let mut j = 0;
     while j < sys_libs.len() {
         let s = &sys_libs[j];
-        if s == "-framework" || s == "-weak_framework" {
+        if matches!(s.as_str(), "-framework" | "-weak_framework" | "-l" | "-F") {
             if let Some(val) = sys_libs.get(j + 1) {
                 buf.extend_from_slice(s.as_bytes());
                 buf.push(b':');
                 buf.extend_from_slice(val.as_bytes());
                 buf.push(0);
+                j += 2;
+                continue;
+            }
+        } else if s == "-L" {
+            if let Some(dir) = sys_libs.get(j + 1) {
+                if !is_ephemeral_rustc_temp_dir(dir) {
+                    buf.extend_from_slice(b"-L:");
+                    buf.extend_from_slice(dir.as_bytes());
+                    buf.push(0);
+                }
                 j += 2;
                 continue;
             }
@@ -767,29 +1247,15 @@ fn compute_bundle_hash(
         j += 1;
     }
     buf.push(3);
-    let mut stamped: Vec<(String, u64, u128)> = Vec::with_capacity(rlibs.len());
-    for rlib in rlibs {
-        let canon = fs::canonicalize(rlib).unwrap_or_else(|_| rlib.clone());
-        let meta =
-            fs::metadata(&canon).map_err(|e| format!("stat rlib {}: {e}", canon.display()))?;
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        stamped.push((canon.to_string_lossy().to_string(), meta.len(), mtime));
-    }
-    stamped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (path_s, len, mtime) in &stamped {
-        buf.extend_from_slice(path_s.as_bytes());
+    for stamp in stamps {
+        buf.extend_from_slice(stamp.path.as_bytes());
         buf.push(b':');
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(&mtime.to_le_bytes());
+        buf.extend_from_slice(&stamp.len.to_le_bytes());
+        buf.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
         buf.push(0);
     }
     let full = sha256_hex(&[&buf]);
-    Ok(full[..16].to_string())
+    full[..16].to_string()
 }
 
 fn is_ephemeral_rustc_temp_dir(path: &str) -> bool {
@@ -797,7 +1263,11 @@ fn is_ephemeral_rustc_temp_dir(path: &str) -> bool {
     Path::new(trimmed)
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name.starts_with("rustc") && name.len() == 11)
+        .is_some_and(|name| {
+            name.starts_with("rustc")
+                && (11..=14).contains(&name.len())
+                && name[5..].chars().all(|c| c.is_ascii_alphanumeric())
+        })
 }
 
 fn run_linker_with_rsp_if_needed(
@@ -1195,17 +1665,21 @@ mod tests {
     }
 
     #[test]
-    fn classifies_two_tier_ext_vs_ws_and_preserves_c_archives() {
+    fn classifies_sysroot_deps_hot_and_two_token_native_flags() {
         let args: Vec<String> = [
             "/tmp/symbols.o",
             "/tmp/test.rcgu.o",
             "/deps/libmy_ws-0123456789abcdef.rlib",
             "/deps/libserde-0123456789abcdef.rlib",
-            "/sysroot/libstd-0123456789abcdef.rlib",
+            "/usr/lib/rustlib/aarch64-apple-darwin/lib/libstd-0123456789abcdef.rlib",
             "/deps/libsqlite3.a",
             "-arch",
             "arm64",
             "-mmacosx-version-min=11.0.0",
+            "-L",
+            "/target/debug/build/libsqlite3-sys-123/out",
+            "-l",
+            "sqlite3",
             "-framework",
             "Security",
             "-lSystem",
@@ -1216,26 +1690,43 @@ mod tests {
         .map(str::to_string)
         .collect();
 
-        let ws: HashSet<String> = ["my_ws".to_string()].into_iter().collect();
+        let hot: HashSet<String> = ["my_ws".to_string()].into_iter().collect();
         let plan = classify_invocation(
             &args,
             PlatformLinker::MacOsMachO,
-            &ws,
+            &hot,
             &HashSet::new(),
             None,
         );
         match plan {
             LinkPlan::Split {
-                ext_rlibs,
-                ws_rlibs,
-                hot_args,
+                sysroot_rlibs,
+                deps_rlibs,
+                ordered_args,
                 sys_libs,
                 target_flags,
                 ..
             } => {
-                assert_eq!(ext_rlibs.len(), 2);
-                assert_eq!(ws_rlibs.len(), 1);
-                assert!(hot_args.contains(&"/deps/libsqlite3.a".to_string()));
+                assert_eq!(sysroot_rlibs.len(), 1);
+                assert_eq!(deps_rlibs.len(), 1);
+                assert!(ordered_args.contains(&OrderedArg::Hot(
+                    "/deps/libmy_ws-0123456789abcdef.rlib".to_string()
+                )));
+                assert!(ordered_args.contains(&OrderedArg::Hot("/deps/libsqlite3.a".to_string())));
+                // Two-token `-L <dir>` and `-l <name>` must stay paired in `sys_libs`.
+                let l_idx = sys_libs
+                    .iter()
+                    .position(|s| s == "-L")
+                    .expect("-L in sys_libs");
+                assert_eq!(
+                    sys_libs[l_idx + 1],
+                    "/target/debug/build/libsqlite3-sys-123/out"
+                );
+                let lib_idx = sys_libs
+                    .iter()
+                    .position(|s| s == "-l")
+                    .expect("-l in sys_libs");
+                assert_eq!(sys_libs[lib_idx + 1], "sqlite3");
                 assert!(sys_libs.contains(&"-framework".to_string()));
                 assert!(sys_libs.contains(&"Security".to_string()));
                 assert!(target_flags.contains(&"-arch".to_string()));
@@ -1243,6 +1734,115 @@ mod tests {
             }
             LinkPlan::PassThrough { reason } => panic!("expected Split, got PassThrough({reason})"),
         }
+    }
+
+    #[test]
+    fn superset_and_residual_deps_bundle_selection_reuses_and_upgrades_sysroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle_file = dir.path().join("libgalv_deps_aabbccdd.dylib");
+        let sysroot_small_file = dir.path().join("libgalv_sysroot_small.dylib");
+        let sysroot_superset_file = dir.path().join("libgalv_sysroot_superset.dylib");
+        fs::write(&bundle_file, b"stub").unwrap();
+        fs::write(&sysroot_small_file, b"stub").unwrap();
+        fs::write(&sysroot_superset_file, b"stub").unwrap();
+
+        let s_std = RlibStamp {
+            path: "/rustlib/libstd.rlib".into(),
+            len: 2_000_000,
+            mtime_ns: 1,
+        };
+        let s_pm = RlibStamp {
+            path: "/rustlib/libproc_macro.rlib".into(),
+            len: 300_000,
+            mtime_ns: 2,
+        };
+        let r1 = RlibStamp {
+            path: "/deps/liba.rlib".into(),
+            len: 50_000_000,
+            mtime_ns: 1,
+        };
+        let r2 = RlibStamp {
+            path: "/deps/libb.rlib".into(),
+            len: 50_000_000,
+            mtime_ns: 2,
+        };
+        let r3 = RlibStamp {
+            path: "/deps/libc.rlib".into(),
+            len: 5_000_000,
+            mtime_ns: 3,
+        };
+
+        let index = DepsBundleIndex {
+            entries: vec![DepsBundleEntry {
+                bundle_name: "libgalv_deps_aabbccdd.dylib".into(),
+                real_linker: "cc".into(),
+                dylib_ext: "dylib".into(),
+                sysroot_bundle_name: "libgalv_sysroot_superset.dylib".into(),
+                sysroot_rlibs: vec![s_std.clone(), s_pm.clone()],
+                target_flags: vec!["-arch".into(), "arm64".into()],
+                external_l_dirs: vec![],
+                rlibs: vec![r1.clone(), r2.clone()],
+            }],
+        };
+
+        // 1. Strict subset hit with smaller sysroot ({std} ⊆ {std, proc_macro}) -> reuses bundle
+        //    AND upgrades effective sysroot to `sysroot_superset_file` so `proc_macro` symbols resolve.
+        let (path, chosen_sys, covered) = select_reusable_deps_bundle(
+            &index,
+            dir.path(),
+            "cc",
+            "dylib",
+            &sysroot_small_file,
+            std::slice::from_ref(&s_std),
+            &["-arch".into(), "arm64".into()],
+            &[],
+            std::slice::from_ref(&r1),
+            r1.len,
+        )
+        .expect("subset must reuse superset bundle and upgrade sysroot");
+        assert_eq!(path, bundle_file);
+        assert_eq!(chosen_sys, sysroot_superset_file);
+        assert_eq!(covered.len(), 1);
+
+        // 2. High-overlap residual reuse: wants {r1, r2, r3} (95% covered, 5MB residual).
+        let wanted = vec![r1.clone(), r2.clone(), r3.clone()];
+        let (path2, chosen_sys2, covered2) = select_reusable_deps_bundle(
+            &index,
+            dir.path(),
+            "cc",
+            "dylib",
+            &sysroot_superset_file,
+            &[s_std, s_pm],
+            &["-arch".into(), "arm64".into()],
+            &[],
+            &wanted,
+            r1.len + r2.len + r3.len,
+        )
+        .expect("95% overlap with 5MB residual must reuse bundle");
+        assert_eq!(path2, bundle_file);
+        assert_eq!(chosen_sys2, sysroot_superset_file);
+        assert_eq!(covered2.len(), 2);
+        assert!(!covered2.contains(&r3.path));
+    }
+
+    #[test]
+    fn detects_registry_rlib_via_sibling_dep_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_rlib = dir.path().join("libserde_json-16c93e5b6315e954.rlib");
+        let reg_d = dir.path().join("serde_json-16c93e5b6315e954.d");
+        fs::write(&reg_rlib, b"").unwrap();
+        fs::write(
+            &reg_d,
+            "/tmp/serde_json-16c93e5b6315e954.d: /Users/me/.cargo/registry/src/index.crates.io/serde_json-1.0.157/src/lib.rs\n",
+        )
+        .unwrap();
+        assert!(is_registry_rlib(&reg_rlib));
+
+        let ws_rlib = dir.path().join("libserde_json-2d76bb7e30a5386e.rlib");
+        let ws_d = dir.path().join("serde_json-2d76bb7e30a5386e.d");
+        fs::write(&ws_rlib, b"").unwrap();
+        fs::write(&ws_d, "/tmp/serde_json-2d76bb7e30a5386e.d: src/lib.rs\n").unwrap();
+        assert!(!is_registry_rlib(&ws_rlib));
     }
 
     #[test]
