@@ -13,6 +13,7 @@ use crate::{
     cargo_exec::{clean_selected_packages, warm_workspace_deps},
     linker_timer::{detect_host_triple, prepare_wrapper_shims},
     pipeline_runner::{RunDirGuard, make_run_dir, run_pipeline_in_dir, run_vanilla_baseline},
+    zero_link_driver::AdvisoryLock,
 };
 
 /// Runs an apples-to-apples `--compare` benchmark for any set of active `EnginePass`es
@@ -40,11 +41,18 @@ pub fn run_compare_with_progress(
     let selected_owned: Vec<PackageInfo> = selected_refs.iter().map(|p| (*p).clone()).collect();
     let active_triple = match &opts.target {
         Some(t) => t.clone(),
-        None => detect_host_triple()?,
+        None => std::env::var("CARGO_BUILD_TARGET")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(Ok)
+            .unwrap_or_else(detect_host_triple)?,
     };
 
     let compare_target_dir = graph.galv_dir().join("compare-target");
     fs::create_dir_all(&compare_target_dir)?;
+    // Serialize concurrent `--compare` invocations sharing `compare-target/` through test execution.
+    let _bench_lock = AdvisoryLock::acquire(&compare_target_dir.join(".galv-bench.lock"))
+        .map_err(std::io::Error::other)?;
 
     // Always disable the warm fused binary cache inside `--compare` so vanilla vs. galv
     // compares honest cold-package rebuilds apples-to-apples.
@@ -83,6 +91,8 @@ pub fn run_compare_with_progress(
     )?;
 
     // 3. Accelerated run on identical clean selected packages inside compare-target.
+    // Wipe isolated compare dep-bundles before a cold compare so cold bundle builds are measured honestly.
+    let _ = fs::remove_dir_all(compare_target_dir.join("galv").join("dep-bundles"));
     clean_selected_packages(&compare_opts, &selected_refs, Some(&compare_target_dir))?;
     let acc_dir = run_guard.0.join("accelerated");
     fs::create_dir_all(&acc_dir)?;

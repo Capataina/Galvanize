@@ -1,34 +1,77 @@
-# Pinned open-source Rust corpus for `just bench` (`xtask`).
+# Pinned 10-repo offline-deterministic Rust archetype corpus for `just bench` / `just bench-matrix`.
 # Zero manual crate lists: `xtask` auto-discovers applicable crates via
 # `galv-core` + `galv-passes` + host preflight.
 
+# 1. Self-dogfood 5-crate CLI workspace + E2E subprocess fixtures
 [[repo]]
 name = "galvanize"
 path = "."
 top = 6
 
+# 2. Heavy generic ML/math workspace (236 rlibs, hidden OnceLock singletons)
 [[repo]]
 name = "burn"
 url = "https://github.com/tracel-ai/burn.git"
 rev = "b35ba837a6ec19631f11837cc1da336292ebd4c4"
 top = 6
 
-[[repo]]
-name = "tokio"
-url = "https://github.com/tokio-rs/tokio.git"
-rev = "c0187b1b035d88c25f42d1fc3e60011791ad8196"
-features = ["full"]
-top = 6
-
-[[repo]]
-name = "reqwest"
-url = "https://github.com/seanmonstar/reqwest.git"
-rev = "2d987b7920fd2b1bb8bc2e03888a8d5614e476e8"
-top = 6
-
+# 3. Heavy proc-macros + testable [[example]] targets + fast negative control
 [[repo]]
 name = "clap"
 url = "https://github.com/clap-rs/clap.git"
 rev = "275db34ea9ac56b0f07bba784ab77a535bb492cc"
 features = ["derive", "cargo", "env"]
 top = 6
+
+# 5. Serialization + macro-heavy integration & unit mix
+[[repo]]
+name = "serde_json"
+url = "https://github.com/serde-rs/json.git"
+rev = "fb0e0849a5f39efdf2847519d762fd130ec9f290"
+top = 6
+
+# 6. Multi-crate CLI workspace with CARGO_BIN_EXE_* subprocess tests + regex/SIMD
+[[repo]]
+name = "ripgrep"
+url = "https://github.com/BurntSushi/ripgrep.git"
+rev = "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
+top = 6
+
+# 7. Deep async trait generics + tower/hyper web service workspace
+[[repo]]
+name = "axum"
+url = "https://github.com/tokio-rs/axum.git"
+rev = "b04b2988591c79793d964ebdac2b50e88eccc648"
+top = 6
+
+# 8. Offline HTTP/1+2 networking library (zero external internet flake)
+[[repo]]
+name = "hyper"
+url = "https://github.com/hyperium/hyper.git"
+rev = "2a6eef70dfab92c47225e7ed66a22800de2b9ee0"
+features = ["full"]
+top = 6
+
+# 9. Work-stealing thread-pool & data-parallelism stress tests (TLS/MT parity)
+[[repo]]
+name = "rayon"
+url = "https://github.com/rayon-rs/rayon.git"
+rev = "599425d4a4c64714632817f48496dbc53f656a90"
+top = 6
+
+# 9. Bundled C FFI static archive linking (libsqlite3-sys .a + Rust .rlib)
+[[repo]]
+name = "rusqlite"
+url = "https://github.com/rusqlite/rusqlite.git"
+rev = "e11a67c7adb564b7fb64b2a4ba01af1b47c1c183"
+features = ["bundled"]
+top = 6
+
+# 10. Massive async runtime (250+ integration tests, multi-line Cargo metadata)
+[[repo]]
+name = "tokio"
+url = "https://github.com/tokio-rs/tokio.git"
+rev = "c0187b1b035d88c25f42d1fc3e60011791ad8196"
+features = ["full"]
+top = 6
+timeout_secs = 600

@@ -53,6 +53,9 @@ const PROCESS_GLOBAL_MUTATORS: &[&str] = &[
     "set_global_default",
     "set_boxed_logger",
     "set_logger",
+    "sigaction",
+    "ctrl_c",
+    "signal",
 ];
 
 #[derive(Debug, Clone)]
@@ -392,6 +395,7 @@ mod tests {
         PackageInfo {
             id: "demo 0.1.0".into(),
             name: "demo".into(),
+            version: "0.1.0".into(),
             manifest_path: dir.join("Cargo.toml"),
             edition: "2024".into(),
             targets,

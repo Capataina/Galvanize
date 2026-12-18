@@ -17,10 +17,14 @@ dogfood:
     cargo build -p galv
     ./target/debug/galv test --fuse-bins --compare
 
-# Benchmark `galv --fuse-bins` across the pinned OSS corpus in `bench/corpus.toml`.
+# Benchmark `galv` across the pinned 10-repo OSS corpus in `bench/corpus.toml`.
 bench *ARGS:
     cargo run --quiet -p xtask -- bench {{ARGS}}
 
-# Benchmark `galv --fuse-bins` against any external git URL or local Cargo workspace path.
+# Run full combinatorial `galv matrix` across the 10-repo OSS corpus.
+bench-matrix *ARGS:
+    cargo run --quiet -p xtask -- bench --pass matrix {{ARGS}}
+
+# Benchmark `galv` against any external git URL or local Cargo workspace path.
 bench-repo TARGET *ARGS:
     cargo run --quiet -p xtask -- bench --repo {{TARGET}} {{ARGS}}

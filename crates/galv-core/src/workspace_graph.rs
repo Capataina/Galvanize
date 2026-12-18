@@ -22,6 +22,8 @@ pub struct WorkspaceGraph {
 pub struct PackageInfo {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub version: String,
     pub manifest_path: PathBuf,
     pub edition: String,
     pub targets: Vec<TargetInfo>,
@@ -89,6 +91,31 @@ impl WorkspaceGraph {
             .to_string()
     }
 
+    /// Normalized Rust crate identifiers (`-` → `_`) for all workspace member packages and
+    /// their library targets, used by `--zero-link` to partition external third-party `.rlib`s
+    /// (Tier 1) from mutable workspace `.rlib`s (Tier 2).
+    pub fn workspace_crate_names(&self) -> HashSet<String> {
+        let member_set: HashSet<&str> = self.workspace_members.iter().map(String::as_str).collect();
+        let mut names = HashSet::new();
+        for pkg in &self.packages {
+            if !member_set.contains(pkg.id.as_str()) {
+                continue;
+            }
+            names.insert(pkg.name.replace('-', "_"));
+            for target in &pkg.targets {
+                if target.kind.iter().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
+                    )
+                }) {
+                    names.insert(target.name.replace('-', "_"));
+                }
+            }
+        }
+        names
+    }
+
     /// Returns workspace packages selected by optional `-p <pkg>` filter;
     /// when `filter` is empty, returns workspace members (default members if present).
     ///
@@ -117,7 +144,12 @@ impl WorkspaceGraph {
                 let pkg = self
                     .packages
                     .iter()
-                    .find(|p| self.workspace_members.contains(&p.id) && &p.name == wanted)
+                    .find(|p| {
+                        self.workspace_members.contains(&p.id)
+                            && (&p.name == wanted
+                                || &p.id == wanted
+                                || &p.cargo_pkg_spec() == wanted)
+                    })
                     .ok_or_else(|| CoreError::UnknownPackage(wanted.clone()))?;
                 if is_excluded(&pkg.name) {
                     continue;
@@ -147,6 +179,17 @@ impl WorkspaceGraph {
 }
 
 impl PackageInfo {
+    /// Unambiguous Cargo `-p` PackageIdSpec (`path+file://...#<name>@<ver>` when emitted by
+    /// modern `cargo metadata`), preventing `specification '<name>' is ambiguous` even when a
+    /// workspace's dev-deps pull the exact same version of itself from `crates.io` (`serde_json`).
+    pub fn cargo_pkg_spec(&self) -> String {
+        if self.id.starts_with("path+") || self.id.starts_with("registry+") {
+            self.id.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+
     pub fn manifest_dir(&self) -> &Path {
         self.manifest_path
             .parent()

@@ -100,7 +100,7 @@ pub fn apply_package_selection(
     selected: &[&PackageInfo],
 ) {
     for pkg in selected {
-        cmd.arg("-p").arg(&pkg.name);
+        cmd.arg("-p").arg(pkg.cargo_pkg_spec());
     }
 }
 
@@ -139,7 +139,7 @@ pub fn compile_standalone_tests(
     if all_selected.len() > 1 {
         apply_package_selection(&mut cmd, opts, all_selected);
     } else {
-        cmd.arg("-p").arg(&pkg.name);
+        cmd.arg("-p").arg(pkg.cargo_pkg_spec());
     }
     for t in targets {
         cmd.arg("--test").arg(&t.name);
@@ -542,7 +542,7 @@ pub fn run_doctests(
     let mut cmd = cargo_base_cmd(opts, "test", target_dir_override);
     cmd.arg("--doc");
     for pkg in &lib_pkgs {
-        cmd.arg("-p").arg(&pkg.name);
+        cmd.arg("-p").arg(pkg.cargo_pkg_spec());
     }
     // Preserve identical linker shim path (unlogged) so `cargo test --doc` never flips
     // Cargo's proc-macro/build-script linker fingerprint between benchmark phases.
@@ -616,7 +616,7 @@ pub fn clean_selected_packages(
         let mut cmd = Command::new("cargo");
         cmd.arg("clean")
             .arg("-p")
-            .arg(&pkg.name)
+            .arg(pkg.cargo_pkg_spec())
             .current_dir(&opts.cwd);
         if let Some(manifest) = &opts.manifest_path {
             cmd.arg("--manifest-path").arg(manifest);

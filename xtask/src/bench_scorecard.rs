@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use galv_core::run_metrics::{CompareReport, ParityStatus};
+use galv_core::run_metrics::{CompareReport, MatrixCellStatus, MatrixReport, ParityStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::target_discovery::{DiscoveryOptions, DiscoveryPlan, discover_bench_targets};
@@ -32,6 +32,16 @@ pub struct RepoSpec {
     pub timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchPassMode {
+    #[default]
+    FuseBins,
+    ZeroLink,
+    Both,
+    MatrixCold,
+    MatrixBoth,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoBenchResult {
     pub name: String,
@@ -39,6 +49,8 @@ pub struct RepoBenchResult {
     pub rev: Option<String>,
     pub discovery: DiscoveryPlan,
     pub compare: Option<CompareReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<MatrixReport>,
     pub error: Option<String>,
     pub elapsed_ms: u64,
 }
@@ -55,6 +67,7 @@ pub struct ScorecardArtifact {
 pub struct BenchRunConfig {
     pub workspace_root: PathBuf,
     pub galv_exe: PathBuf,
+    pub pass_mode: BenchPassMode,
     pub top_override: Option<usize>,
     pub all_crates: bool,
     pub skip_preflight: bool,
@@ -171,6 +184,7 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
             rev: resolved_rev,
             discovery,
             compare: None,
+            matrix: None,
             error: Some("no host-supported crates with integration tests found".to_string()),
             elapsed_ms: started.elapsed().as_millis() as u64,
         };
@@ -178,8 +192,15 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
 
     let selected_names: Vec<&str> = discovery.selected.iter().map(|c| c.name.as_str()).collect();
     let fusable_sum: usize = discovery.selected.iter().map(|c| c.fusable_bins).sum();
+    let mode_desc = match cfg.pass_mode {
+        BenchPassMode::FuseBins => "galv --fuse-bins --compare",
+        BenchPassMode::ZeroLink => "galv --zero-link --compare",
+        BenchPassMode::Both => "galv --fuse-bins --zero-link --compare",
+        BenchPassMode::MatrixCold => "galv matrix --mode cold",
+        BenchPassMode::MatrixBoth => "galv matrix --mode both",
+    };
     eprintln!(
-        "[bench] {}: selected {} crate(s) ({} fusable bins): {} — running galv --fuse-bins --compare...",
+        "[bench] {}: selected {} crate(s) ({} fusable bins): {} — running {mode_desc}...",
         spec.name,
         selected_names.len(),
         fusable_sum,
@@ -195,11 +216,29 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
     }
 
     let mut cmd = Command::new(&cfg.galv_exe);
-    cmd.arg("test")
-        .arg("--fuse-bins")
-        .arg("--compare")
-        .arg("--json")
-        .current_dir(&repo_dir)
+    let is_matrix = matches!(
+        cfg.pass_mode,
+        BenchPassMode::MatrixCold | BenchPassMode::MatrixBoth
+    );
+    match cfg.pass_mode {
+        BenchPassMode::FuseBins => {
+            cmd.args(["test", "--fuse-bins", "--compare", "--json"]);
+        }
+        BenchPassMode::ZeroLink => {
+            cmd.args(["test", "--zero-link", "--compare", "--json"]);
+        }
+        BenchPassMode::Both => {
+            cmd.args(["test", "--fuse-bins", "--zero-link", "--compare", "--json"]);
+        }
+        BenchPassMode::MatrixCold => {
+            cmd.args(["matrix", "--mode", "cold", "--json"]);
+        }
+        BenchPassMode::MatrixBoth => {
+            cmd.args(["matrix", "--mode", "both", "--json"]);
+        }
+    }
+    cmd.current_dir(&repo_dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -218,6 +257,56 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
 
     let timeout = Duration::from_secs(spec.timeout_secs.unwrap_or(cfg.default_timeout_secs));
     match run_command_with_timeout(cmd, timeout, &spec.name) {
+        Ok((exit_code, stdout, stderr)) if is_matrix => {
+            match serde_json::from_str::<MatrixReport>(&stdout) {
+                Ok(report) => {
+                    let broken: Vec<String> = report
+                        .cells
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                c.status,
+                                MatrixCellStatus::ParityMismatch | MatrixCellStatus::Error
+                            )
+                        })
+                        .map(|c| format!("{}: {}", c.label, c.error.as_deref().unwrap_or("failed")))
+                        .collect();
+                    let error = if broken.is_empty() {
+                        None
+                    } else {
+                        Some(format!(
+                            "matrix failures (exit {exit_code}): {}",
+                            broken.join("; ")
+                        ))
+                    };
+                    RepoBenchResult {
+                        name: spec.name.clone(),
+                        source,
+                        rev: resolved_rev,
+                        discovery,
+                        compare: None,
+                        matrix: Some(report),
+                        error,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    }
+                }
+                Err(parse_err) => {
+                    let tail = stderr_tail(&stderr, 6);
+                    RepoBenchResult {
+                        name: spec.name.clone(),
+                        source,
+                        rev: resolved_rev,
+                        discovery,
+                        compare: None,
+                        matrix: None,
+                        error: Some(format!(
+                            "galv matrix exited {exit_code} without valid JSON ({parse_err}): {tail}"
+                        )),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    }
+                }
+            }
+        }
         Ok((exit_code, stdout, stderr)) => match serde_json::from_str::<CompareReport>(&stdout) {
             Ok(report) => {
                 let error = if report.parity.is_mismatch() {
@@ -241,6 +330,7 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
                     rev: resolved_rev,
                     discovery,
                     compare: Some(report),
+                    matrix: None,
                     error,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 }
@@ -253,6 +343,7 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
                     rev: resolved_rev,
                     discovery,
                     compare: None,
+                    matrix: None,
                     error: Some(format!(
                         "galv exited {exit_code} without valid JSON ({parse_err}): {tail}"
                     )),
@@ -266,6 +357,7 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
             rev: resolved_rev,
             discovery,
             compare: None,
+            matrix: None,
             error: Some(err),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
@@ -292,6 +384,7 @@ fn empty_error_result(
             is_control_fallback: false,
         },
         compare: None,
+        matrix: None,
         error: Some(err),
         elapsed_ms,
     }
@@ -451,9 +544,15 @@ fn run_command_with_timeout(
     timeout: Duration,
     repo_label: &str,
 ) -> Result<(i32, String, String), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn galv: {e}"))?;
+    let child_pid = child.id();
 
     let mut stdout_pipe = child
         .stdout
@@ -497,6 +596,14 @@ fn run_command_with_timeout(
             Ok(Some(s)) => break s,
             Ok(None) => {
                 if start.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    {
+                        unsafe extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        const SIGKILL: i32 = 9;
+                        let _ = unsafe { kill(-(child_pid as i32), SIGKILL) };
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("timed out after {}s", timeout.as_secs()));
@@ -565,7 +672,7 @@ pub fn render_scorecard_terminal(results: &[RepoBenchResult]) -> String {
     }
 
     let mut out = String::new();
-    out.push_str("\nGalvanize `--fuse-bins` Benchmark Scorecard\n");
+    out.push_str("\nGalvanize Benchmark Scorecard\n");
     out.push_str(&format_aligned_row(&headers.map(str::to_string), &widths));
     out.push('\n');
     let sep: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
@@ -640,6 +747,32 @@ fn format_aligned_row(row: &[String; 8], widths: &[usize; 8]) -> String {
 }
 
 pub fn format_live_repo_summary(res: &RepoBenchResult) -> String {
+    if let Some(m) = &res.matrix {
+        let cell_summaries: Vec<String> = m
+            .cells
+            .iter()
+            .map(|c| {
+                let speed = c
+                    .edit_speedup
+                    .map(|es| format!("{:.2}×/{:.2}×e", c.wall_speedup, es))
+                    .unwrap_or_else(|| format!("{:.2}×", c.wall_speedup));
+                let tag = match c.status {
+                    MatrixCellStatus::Reference => "ref".to_string(),
+                    MatrixCellStatus::Passed => speed,
+                    MatrixCellStatus::ParityMismatch => "MISMATCH".to_string(),
+                    MatrixCellStatus::Error => "ERR".to_string(),
+                };
+                format!("{}={tag}", c.label)
+            })
+            .collect();
+        return format!(
+            "[bench] {}: matrix done | winner={} | {} tests | {}",
+            res.name,
+            m.winner_label,
+            m.total_tests,
+            cell_summaries.join(" · ")
+        );
+    }
     let row = format_row(res);
     format!(
         "[bench] {}: done | bins {} | wall {} | link {} | run {} | disk {} | {}",
@@ -657,6 +790,70 @@ fn format_row(res: &RepoBenchResult) -> [String; 8] {
     } else {
         res.discovery.selected.len().to_string()
     };
+
+    if let Some(m) = &res.matrix {
+        let base_cell = m.cells.first();
+        let win_cell = m.cells.iter().find(|c| c.label == m.winner_label);
+        let all_ok = m.cells.iter().all(|c| {
+            matches!(
+                c.status,
+                MatrixCellStatus::Reference | MatrixCellStatus::Passed
+            )
+        });
+        let (bins, wall, link, run, disk) = match (base_cell, win_cell) {
+            (Some(b), Some(w)) => (
+                format!(
+                    "{}→{}",
+                    b.timings.binaries_linked, w.timings.binaries_linked
+                ),
+                format!(
+                    "{}→{} ({:.2}×)",
+                    fmt_ms(b.timings.wall_ms),
+                    fmt_ms(w.timings.wall_ms),
+                    w.wall_speedup
+                ),
+                format!(
+                    "{}→{}",
+                    fmt_ms(b.timings.link_ms),
+                    fmt_ms(w.timings.link_ms)
+                ),
+                w.edit_wall_ms
+                    .zip(b.edit_wall_ms)
+                    .map(|(we, be)| {
+                        format!(
+                            "{}→{} ({:.2}×)",
+                            fmt_ms(be),
+                            fmt_ms(we),
+                            w.edit_speedup.unwrap_or(1.0)
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!("{}→{}", fmt_ms(b.timings.run_ms), fmt_ms(w.timings.run_ms))
+                    }),
+                format!(
+                    "{}→{}",
+                    fmt_bytes(b.timings.bytes_written),
+                    fmt_bytes(w.timings.bytes_written)
+                ),
+            ),
+            _ => ("—".into(), "—".into(), "—".into(), "—".into(), "—".into()),
+        };
+        let status = if all_ok {
+            format!("✓ {} ({})", m.total_tests, m.winner_label)
+        } else {
+            format!("✗ FAIL ({})", m.winner_label)
+        };
+        return [
+            res.name.clone(),
+            crates_col,
+            bins,
+            wall,
+            link,
+            run,
+            disk,
+            status,
+        ];
+    }
 
     let Some(cmp) = &res.compare else {
         return [
