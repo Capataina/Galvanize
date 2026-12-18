@@ -73,13 +73,27 @@ pub fn run_compare(
         passes,
     )?;
 
-    let parity = ParityStatus::compare_outcomes(
+    let (parity, identity_diffs) = ParityStatus::compare_outcomes(
         baseline.report.counts,
         baseline.report.exit_code,
+        &baseline.report.test_outcomes,
         accelerated.report.counts,
         accelerated.report.exit_code,
+        &accelerated.report.test_outcomes,
     );
     accelerated.report.parity = parity;
+    for diff in identity_diffs.iter().take(10) {
+        accelerated
+            .report
+            .notes
+            .push(format!("parity diff: {diff}"));
+    }
+    if identity_diffs.len() > 10 {
+        accelerated.report.notes.push(format!(
+            "parity diff: +{} more mismatched tests",
+            identity_diffs.len() - 10
+        ));
+    }
 
     let mut failure_output = String::new();
     if !baseline.failure_output.is_empty() {

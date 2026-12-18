@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use galv_core::{
-    run_metrics::TestCounts,
+    run_metrics::{TestCounts, TestOutcome, parse_libtest_identities},
     workspace_graph::{PackageInfo, TargetInfo},
 };
 
@@ -22,6 +22,9 @@ pub struct CompiledBinary {
     pub manifest_dir: PathBuf,
     pub extra_env: BTreeMap<String, String>,
     pub is_harness: bool,
+    /// For fused integration binaries, maps each synthesised module ident (`my_test`)
+    /// back to its original Cargo test target name (`my-test`) for exact per-test identity parity.
+    pub fused_mod_map: HashMap<String, String>,
 }
 
 pub fn cargo_base_cmd(
@@ -101,7 +104,6 @@ pub fn compile_standalone_tests(
         cmd.arg("--test").arg(&t.name);
     }
     apply_linker_shim_env(&mut cmd, shims, host_triple, Some(linker_log));
-    cmd.env("RUSTC_WORKSPACE_WRAPPER", &shims.rustc_shim);
 
     let out = cmd.output()?;
     if !out.status.success() {
@@ -188,6 +190,7 @@ pub fn parse_compiled_binaries(
                 manifest_dir: pkg.manifest_dir().to_path_buf(),
                 extra_env: BTreeMap::new(),
                 is_harness,
+                fused_mod_map: HashMap::new(),
             });
         }
     }
@@ -206,8 +209,9 @@ pub fn parse_compiled_binaries(
 pub fn execute_binaries(
     binaries: &[CompiledBinary],
     test_args: &[String],
-) -> Result<(TestCounts, i32, String), EngineError> {
+) -> Result<(TestCounts, BTreeMap<String, TestOutcome>, i32, String), EngineError> {
     let mut total_counts = TestCounts::default();
+    let mut identities = BTreeMap::new();
     let mut exit_code = 0i32;
     let mut failure_output = String::new();
 
@@ -229,6 +233,16 @@ pub fn execute_binaries(
 
         if bin.is_harness {
             total_counts.add(TestCounts::parse_libtest_output(&stdout));
+            let bin_ids = parse_libtest_identities(&stdout, |raw_name| {
+                if !bin.fused_mod_map.is_empty()
+                    && let Some((mod_ident, rest)) = raw_name.split_once("::")
+                    && let Some(orig_target) = bin.fused_mod_map.get(mod_ident)
+                {
+                    return format!("{}::{}::{}", bin.package_name, orig_target, rest);
+                }
+                format!("{}::{}::{}", bin.package_name, bin.target_name, raw_name)
+            });
+            identities.extend(bin_ids);
         }
 
         if !out.status.success() {
@@ -254,7 +268,7 @@ pub fn execute_binaries(
         }
     }
 
-    Ok((total_counts, exit_code, failure_output))
+    Ok((total_counts, identities, exit_code, failure_output))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,6 +279,7 @@ pub fn run_doctests(
     shims: &WrapperShims,
     target_dir_override: Option<&Path>,
     counts: &mut TestCounts,
+    identities: &mut BTreeMap<String, TestOutcome>,
     exit_code: &mut i32,
     failure_output: &mut String,
 ) -> Result<(), EngineError> {
@@ -289,6 +304,9 @@ pub fn run_doctests(
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     counts.add(TestCounts::parse_libtest_output(&stdout));
+    identities.extend(parse_libtest_identities(&stdout, |raw_name| {
+        format!("doctest::{raw_name}")
+    }));
 
     if !out.status.success() {
         if *exit_code == 0 {

@@ -388,6 +388,7 @@ mod tests {
                 ignored: 1,
                 filtered_out: 0,
             },
+            test_outcomes: std::collections::BTreeMap::new(),
             parity: ParityStatus::ObservedOnly { actual: 43 },
             exit_code: 0,
             notes: vec![],
@@ -408,6 +409,7 @@ mod tests {
             }],
             timings: PhaseTimings::from_phases(6_500, 1_500, 3_000, 9_500, 50_000_000, 2),
             counts: base.counts,
+            test_outcomes: std::collections::BTreeMap::new(),
             parity: ParityStatus::Verified {
                 expected: 43,
                 actual: 43,

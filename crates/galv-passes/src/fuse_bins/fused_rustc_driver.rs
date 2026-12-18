@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -9,8 +9,8 @@ use galv_engine::{
     EngineError, EngineOptions,
     cargo_exec::{CompiledBinary, cargo_base_cmd, compile_standalone_tests},
     linker_timer::{
-        CapturedRustcInvocation, ENV_CAPTURE_OUT, ENV_LINKER_LOG, ENV_REAL_LINKER, PROBE_CFG_NAME,
-        WrapperShims, apply_linker_shim_env, linker_env_var_name,
+        CapturedRustcInvocation, ENV_LINKER_LOG, ENV_REAL_LINKER, PROBE_PRINT_ARG, WrapperShims,
+        apply_linker_shim_env, inherited_clean_env, linker_env_var_name, parse_cargo_vv_rustc_line,
     },
 };
 
@@ -33,17 +33,9 @@ pub fn build_fused_package_binaries(
 ) -> Result<Vec<CompiledBinary>, EngineError> {
     let pkg = &plan.package;
     let carrier = plan.fusable[0].clone();
-    let capture_path = run_dir.join(format!("capture_{}.json", sanitize_slug(&pkg.name)));
 
-    let captured = capture_carrier_invocation(
-        opts,
-        pkg,
-        &carrier,
-        &capture_path,
-        host_triple,
-        shims,
-        target_dir_override,
-    )?;
+    let captured =
+        capture_carrier_invocation(opts, pkg, &carrier, host_triple, shims, target_dir_override)?;
 
     let mut result_bins = Vec::new();
     let mut attempt = 0usize;
@@ -68,11 +60,14 @@ pub fn build_fused_package_binaries(
             .or_else(|| env::var(linker_env_var_name(host_triple)).ok())
             .unwrap_or_else(|| "cc".to_string());
 
+        let mut merged_env = inherited_clean_env();
+        merged_env.extend(captured.env.clone());
+
         let mut cmd = Command::new(&captured.rustc);
         cmd.args(&rewritten)
             .current_dir(&captured.cwd)
             .env_clear()
-            .envs(&captured.env)
+            .envs(&merged_env)
             .env(ENV_LINKER_LOG, linker_log)
             .env(ENV_REAL_LINKER, real_linker);
 
@@ -84,6 +79,11 @@ pub fn build_fused_package_binaries(
                     runtime_env.insert(k.clone(), v.clone());
                 }
             }
+            let fused_mod_map: HashMap<String, String> = synth
+                .entries
+                .iter()
+                .map(|e| (e.mod_ident.clone(), e.target.name.clone()))
+                .collect();
             result_bins.push(CompiledBinary {
                 package_name: pkg.name.clone(),
                 target_name: format!("{}::fused({})", pkg.name, plan.fusable.len()),
@@ -91,6 +91,7 @@ pub fn build_fused_package_binaries(
                 manifest_dir: pkg.manifest_dir().to_path_buf(),
                 extra_env: runtime_env,
                 is_harness: true,
+                fused_mod_map,
             });
             return Ok(result_bins);
         }
@@ -166,37 +167,32 @@ fn capture_carrier_invocation(
     opts: &EngineOptions,
     pkg: &PackageInfo,
     carrier: &TargetInfo,
-    capture_path: &Path,
     host_triple: &str,
     shims: &WrapperShims,
     target_dir_override: Option<&Path>,
 ) -> Result<CapturedRustcInvocation, EngineError> {
-    let _ = fs::remove_file(capture_path);
-
     let mut cmd = cargo_base_cmd(opts, "rustc", target_dir_override);
     cmd.arg("-p")
         .arg(&pkg.name)
         .arg("--test")
         .arg(&carrier.name)
+        .arg("-vv")
         .arg("--")
-        .arg("--cfg")
-        .arg(PROBE_CFG_NAME)
-        .env("RUSTC_WORKSPACE_WRAPPER", &shims.rustc_shim)
-        .env(ENV_CAPTURE_OUT, capture_path);
+        .arg(PROBE_PRINT_ARG);
     apply_linker_shim_env(&mut cmd, shims, host_triple, None);
 
     let out = cmd.output()?;
-    if capture_path.is_file() {
-        let raw = fs::read_to_string(capture_path)?;
-        let _ = fs::remove_file(capture_path);
-        let captured: CapturedRustcInvocation = serde_json::from_str(&raw)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success()
+        && let Some(captured) = parse_cargo_vv_rustc_line(&stderr, &opts.cwd)
+    {
         return Ok(captured);
     }
 
     Err(EngineError::CaptureFailed {
         package: pkg.name.clone(),
         target: carrier.name.clone(),
-        detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        detail: stderr.trim().to_string(),
     })
 }
 

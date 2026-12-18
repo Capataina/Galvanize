@@ -351,6 +351,132 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+pub const PROBE_PRINT_ARG: &str = "--print=crate-name";
+
+/// Parses the `Running \`[KEY=VAL ...] rustc ... --print=crate-name\`` line emitted by
+/// `cargo rustc -vv -- --print=crate-name`.
+///
+/// Using `-vv -- --print=crate-name` captures Cargo's exact resolved `--extern`, `-L`, `--cfg`,
+/// and `CARGO_*` / `OUT_DIR` env vars in ~200 ms with zero `RUSTC_WRAPPER` /
+/// `RUSTC_WORKSPACE_WRAPPER` fingerprint invalidation across sibling workspace crates,
+/// and never writes secrets or capture files to disk.
+pub fn parse_cargo_vv_rustc_line(stderr: &str, cwd: &Path) -> Option<CapturedRustcInvocation> {
+    let mut matched_cmd: Option<&str> = None;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("Running `") else {
+            continue;
+        };
+        let Some(inner) = rest.strip_suffix('`') else {
+            continue;
+        };
+        if inner.contains(PROBE_PRINT_ARG) {
+            matched_cmd = Some(inner);
+        }
+    }
+
+    let tokens = shell_split(matched_cmd?)?;
+    let mut env_map = BTreeMap::new();
+    let mut idx = 0;
+
+    // Leading `KEY=VALUE` assignments emitted by `cargo -vv`.
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if let Some((k, v)) = tok.split_once('=')
+            && !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            env_map.insert(k.to_string(), v.to_string());
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let rustc_token = tokens.get(idx)?;
+    let rustc = PathBuf::from(rustc_token);
+    let args: Vec<String> = tokens[idx + 1..]
+        .iter()
+        .filter(|arg| arg.as_str() != PROBE_PRINT_ARG)
+        .cloned()
+        .collect();
+
+    Some(CapturedRustcInvocation {
+        rustc,
+        args,
+        env: env_map,
+        cwd: cwd.to_path_buf(),
+    })
+}
+
+/// POSIX single/double-quote tokenizer matching Cargo's `shell_escape` formatting in `-vv` output.
+pub fn shell_split(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        break;
+                    }
+                    current.push(inner);
+                }
+            }
+            '"' => {
+                in_token = true;
+                while let Some(inner) = chars.next() {
+                    if inner == '"' {
+                        break;
+                    }
+                    if inner == '\\'
+                        && let Some(esc) = chars.next()
+                    {
+                        current.push(esc);
+                        continue;
+                    }
+                    current.push(inner);
+                }
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(esc) = chars.next() {
+                    current.push(esc);
+                }
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Returns current process env filtered of `GALV_*` wrapper variables, for safe in-memory
+/// inheritance when executing `rustc` directly.
+pub fn inherited_clean_env() -> BTreeMap<String, String> {
+    env::vars()
+        .filter(|(k, _)| {
+            !k.starts_with("GALV_") && k != "RUSTC_WRAPPER" && k != "RUSTC_WORKSPACE_WRAPPER"
+        })
+        .collect()
+}
+
 fn unix_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -361,6 +487,26 @@ fn unix_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_cargo_vv_running_line_with_quotes_and_env() {
+        let stderr = r#"   Compiling burn-core v0.1.0
+     Running `CARGO=/usr/bin/cargo CARGO_PKG_DESCRIPTION='hello world' CARGO_BIN_EXE_demo=/tmp/demo rustc --crate-name alpha --edition=2024 tests/alpha.rs --cfg 'feature="default"' '--allow=clippy::all' --print=crate-name`
+"#;
+        let cap = parse_cargo_vv_rustc_line(stderr, Path::new("/repo")).expect("parsed line");
+        assert_eq!(cap.rustc, PathBuf::from("rustc"));
+        assert_eq!(
+            cap.env.get("CARGO_PKG_DESCRIPTION").map(String::as_str),
+            Some("hello world")
+        );
+        assert_eq!(
+            cap.env.get("CARGO_BIN_EXE_demo").map(String::as_str),
+            Some("/tmp/demo")
+        );
+        assert!(cap.args.contains(&"feature=\"default\"".to_string()));
+        assert!(cap.args.contains(&"--allow=clippy::all".to_string()));
+        assert!(!cap.args.contains(&"--print=crate-name".to_string()));
+    }
 
     #[test]
     fn strips_probe_cfg_in_both_forms() {

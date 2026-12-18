@@ -134,7 +134,7 @@ pub fn run_vanilla_baseline(
     let (link_ms, bytes_written, binaries_linked) = LinkerTimingRecord::summarize(&linker_records);
 
     let run_start = Instant::now();
-    let (mut counts, mut exit_code, mut failure_output) =
+    let (mut counts, mut identities, mut exit_code, mut failure_output) =
         execute_binaries(&binaries, &opts.test_args)?;
     if !opts.integration_only {
         run_doctests(
@@ -144,6 +144,7 @@ pub fn run_vanilla_baseline(
             shims,
             target_dir_override,
             &mut counts,
+            &mut identities,
             &mut exit_code,
             &mut failure_output,
         )?;
@@ -164,6 +165,7 @@ pub fn run_vanilla_baseline(
             binaries_linked,
         ),
         counts,
+        test_outcomes: identities,
         parity: ParityStatus::ObservedOnly {
             actual: counts.total_accounted(),
         },
@@ -246,7 +248,6 @@ pub fn run_pipeline_in_dir(
             &ctx.host_triple,
             Some(&ctx.linker_log),
         );
-        cmd.env("RUSTC_WORKSPACE_WRAPPER", &ctx.shims.rustc_shim);
 
         let out = cmd.output()?;
         if !out.status.success() {
@@ -302,7 +303,6 @@ pub fn run_pipeline_in_dir(
                 &ctx.host_triple,
                 Some(&ctx.linker_log),
             );
-            cmd.env("RUSTC_WORKSPACE_WRAPPER", &ctx.shims.rustc_shim);
 
             let out = cmd.output()?;
             if !out.status.success() {
@@ -336,7 +336,7 @@ pub fn run_pipeline_in_dir(
 
     // Stage 4: Execute all test binaries (+ doctests unless --integration-only).
     let run_start = Instant::now();
-    let (mut counts, mut exit_code, mut failure_output) =
+    let (mut counts, mut identities, mut exit_code, mut failure_output) =
         execute_binaries(&all_binaries, &ctx.opts.test_args)?;
     if !ctx.opts.integration_only {
         let pkg_refs: Vec<&PackageInfo> = ctx.selected_packages.iter().collect();
@@ -347,6 +347,7 @@ pub fn run_pipeline_in_dir(
             &ctx.shims,
             ctx.target_dir_override.as_deref(),
             &mut counts,
+            &mut identities,
             &mut exit_code,
             &mut failure_output,
         )?;
@@ -367,6 +368,7 @@ pub fn run_pipeline_in_dir(
             binaries_linked,
         ),
         counts,
+        test_outcomes: identities,
         parity: ParityStatus::ObservedOnly {
             actual: counts.total_accounted(),
         },
