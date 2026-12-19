@@ -25,7 +25,7 @@ use crate::{
     artifact_cache::{extract_extern_artifact_paths, record_auto_isolated},
     cargo_exec::{
         BinaryExecOutcome, CompiledBinary, ParsedArtifactLine, aggregate_binary_outcomes,
-        apply_package_selection, cargo_base_cmd, compile_standalone_tests, execute_binaries,
+        apply_package_selection, cargo_base_cmd, collect_launch_crashes, compile_standalone_tests,
         execute_binaries_per_item, parse_compiled_binaries, parse_single_artifact_line,
         resolve_target_runner, run_doctests, target_features_satisfied,
     },
@@ -224,8 +224,14 @@ pub fn run_vanilla_baseline(
     });
 
     let run_start = Instant::now();
-    let (counts, identities, exit_code, failure_output) = if opts.no_run {
-        (Default::default(), Default::default(), 0, String::new())
+    let (counts, identities, exit_code, failure_output, notes) = if opts.no_run {
+        (
+            Default::default(),
+            Default::default(),
+            0,
+            String::new(),
+            Vec::new(),
+        )
     } else {
         let target_tmpdir = target_dir_override
             .map(|d| d.join("tmp"))
@@ -235,7 +241,7 @@ pub fn run_vanilla_baseline(
             phase: "baseline",
             detail: format!("running {} test binary(ies) serially", binaries.len()),
         });
-        let (mut c, mut ids, mut ec, mut fail) = execute_binaries(
+        let per_bin = execute_binaries_per_item(
             &binaries,
             &opts.test_args,
             &target_tmpdir,
@@ -243,6 +249,8 @@ pub fn run_vanilla_baseline(
             false,
             progress,
         )?;
+        let notes = collect_launch_crashes(&per_bin);
+        let (mut c, mut ids, mut ec, mut fail) = aggregate_binary_outcomes(per_bin);
         if !opts.integration_only {
             progress.on_event(ProgressEvent::Stage {
                 phase: "baseline",
@@ -260,7 +268,7 @@ pub fn run_vanilla_baseline(
                 &mut fail,
             )?;
         }
-        (c, ids, ec, fail)
+        (c, ids, ec, fail, notes)
     };
     let run_ms = run_start.elapsed().as_millis() as u64;
     let wall_ms = wall_start.elapsed().as_millis() as u64;
@@ -294,7 +302,7 @@ pub fn run_vanilla_baseline(
             actual: counts.total_accounted(),
         },
         exit_code,
-        notes: vec![],
+        notes,
         zero_link: None,
         stream: None,
     };
@@ -688,6 +696,7 @@ pub fn run_pipeline_in_dir(
             StreamHistory::merge_and_save_locked(&plan.history_path, &updates);
         }
 
+        ctx.notes.extend(collect_launch_crashes(&per_bin));
         let (mut c, mut ids, mut ec, mut fail) = aggregate_binary_outcomes(per_bin);
         if let Some((dc, dids, dec, dfail)) = doc_outcome {
             c.add(dc);
@@ -746,6 +755,7 @@ pub fn run_pipeline_in_dir(
             runner.as_deref(),
         );
 
+        ctx.notes.extend(collect_launch_crashes(&per_bin));
         let (mut c, mut ids, mut ec, mut fail) = aggregate_binary_outcomes(per_bin);
         if !ctx.opts.integration_only {
             ctx.progress.on_event(ProgressEvent::Stage {
@@ -1157,7 +1167,7 @@ fn verify_failed_fused_shards(
             &ctx.linker_log,
             ctx.target_dir_override.as_deref(),
             ctx.zero_link_env.as_ref(),
-        ) && let Ok((s_counts, s_ids, s_exit, s_fail)) = execute_binaries(
+        ) && let Ok(standalone_per_bin) = execute_binaries_per_item(
             &standalone_bins,
             &ctx.opts.test_args,
             target_tmpdir,
@@ -1165,6 +1175,9 @@ fn verify_failed_fused_shards(
             false,
             ctx.progress.as_ref(),
         ) {
+            let s_crashes = collect_launch_crashes(&standalone_per_bin);
+            let (s_counts, s_ids, s_exit, s_fail) = aggregate_binary_outcomes(standalone_per_bin);
+            let launch_crash = s_crashes.into_iter().next();
             if s_exit == 0 {
                 let isolated_names: Vec<String> =
                     targets_to_verify.iter().map(|t| t.name.clone()).collect();
@@ -1202,6 +1215,7 @@ fn verify_failed_fused_shards(
                     identities: merged_ids,
                     exit_code: s_exit,
                     failure_output: s_fail,
+                    launch_crash,
                 };
             } else {
                 per_bin[idx] = BinaryExecOutcome {
@@ -1209,6 +1223,7 @@ fn verify_failed_fused_shards(
                     identities: s_ids,
                     exit_code: s_exit,
                     failure_output: s_fail,
+                    launch_crash,
                 };
             }
         }

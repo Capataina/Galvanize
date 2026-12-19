@@ -341,34 +341,13 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         }
         Ok((exit_code, stdout, stderr)) => match serde_json::from_str::<CompareReport>(&stdout) {
             Ok(report) => {
-                let error = if report.parity.is_mismatch() {
+                let error = compare_failure_reason(&report, exit_code, &stderr);
+                if error.is_some() {
                     let tail = stderr_tail(&stderr, 20);
                     if !tail.is_empty() {
-                        eprintln!("[bench] {} mismatch stderr:\n{tail}", spec.name);
+                        eprintln!("[bench] {} failure stderr:\n{tail}", spec.name);
                     }
-                    Some(format!(
-                        "parity mismatch (exit {exit_code}): {}",
-                        report
-                            .accelerated
-                            .notes
-                            .iter()
-                            .filter(|n| n.starts_with("parity diff:"))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ))
-                } else if report.baseline.exit_code != 0 || report.accelerated.exit_code != 0 {
-                    let tail = stderr_tail(&stderr, 20);
-                    if !tail.is_empty() {
-                        eprintln!("[bench] {} non-zero exit stderr:\n{tail}", spec.name);
-                    }
-                    Some(format!(
-                        "non-zero test exit (baseline={}, accelerated={}): {tail}",
-                        report.baseline.exit_code, report.accelerated.exit_code
-                    ))
-                } else {
-                    None
-                };
+                }
                 RepoBenchResult {
                     name: spec.name.clone(),
                     source,
@@ -407,6 +386,55 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
     }
+}
+
+pub fn compare_failure_reason(
+    report: &CompareReport,
+    exit_code: i32,
+    stderr: &str,
+) -> Option<String> {
+    if report.parity.is_mismatch() {
+        return Some(format!(
+            "parity mismatch (exit {exit_code}): {}",
+            report
+                .accelerated
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("parity diff:"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if report.baseline.exit_code != report.accelerated.exit_code {
+        return Some(format!(
+            "exit code mismatch (baseline={}, accelerated={})",
+            report.baseline.exit_code, report.accelerated.exit_code
+        ));
+    }
+    let crash_notes: Vec<&str> = report
+        .baseline
+        .notes
+        .iter()
+        .chain(report.accelerated.notes.iter())
+        .map(String::as_str)
+        .filter(|n| n.starts_with("binary launch/crash failure:"))
+        .collect();
+    if !crash_notes.is_empty()
+        || (report.baseline.exit_code != 0 && report.baseline.counts.failed == 0)
+        || (report.accelerated.exit_code != 0 && report.accelerated.counts.failed == 0)
+    {
+        let detail = if crash_notes.is_empty() {
+            stderr_tail(stderr, 12)
+        } else {
+            crash_notes.join("; ")
+        };
+        return Some(format!(
+            "binary launch/crash failure (baseline_exit={}, accelerated_exit={}): {detail}",
+            report.baseline.exit_code, report.accelerated.exit_code
+        ));
+    }
+    None
 }
 
 fn empty_error_result(
@@ -1056,5 +1084,82 @@ mod tests {
             .find(|r| r.name == "datafusion")
             .expect("datafusion must be present in corpus.toml");
         assert!(!datafusion.packages.is_empty());
+    }
+
+    #[test]
+    fn compare_gate_allows_matching_upstream_test_fail_but_rejects_launch_crashes() {
+        use galv_core::run_metrics::{PhaseTimings, RunReport, TestCounts};
+
+        let make_leg = |exit_code: i32, failed: usize, notes: Vec<String>| RunReport {
+            workspace_name: "clap".into(),
+            passes: vec![],
+            plans: vec![],
+            timings: PhaseTimings::from_phases(10, 5, 10, 20, 100, 1),
+            counts: TestCounts {
+                passed: 1211,
+                failed,
+                ignored: 2,
+                filtered_out: 0,
+            },
+            test_outcomes: Default::default(),
+            parity: ParityStatus::Verified {
+                expected: 1214,
+                actual: 1214,
+            },
+            exit_code,
+            notes,
+            zero_link: None,
+            stream: None,
+        };
+
+        // Matching upstream test failure (e.g. clap trycmd snapshot on Linux) passes parity gate.
+        let upstream_fail = CompareReport {
+            workspace_name: "clap".into(),
+            baseline: make_leg(101, 1, vec![]),
+            accelerated: make_leg(101, 1, vec![]),
+            parity: ParityStatus::Verified {
+                expected: 1214,
+                actual: 1214,
+            },
+        };
+        assert!(compare_failure_reason(&upstream_fail, 101, "").is_none());
+
+        // Symmetric loader/startup crash (non-zero exit with 0 failed tests) must fail gate.
+        let symmetric_crash = CompareReport {
+            workspace_name: "clap".into(),
+            baseline: make_leg(101, 0, vec![]),
+            accelerated: make_leg(101, 0, vec![]),
+            parity: ParityStatus::Verified {
+                expected: 1213,
+                actual: 1213,
+            },
+        };
+        assert!(
+            compare_failure_reason(&symmetric_crash, 101, "dyld: Library not loaded").is_some()
+        );
+
+        // Per-binary launch crash note must fail gate even when another binary had a test failure.
+        let mixed_crash = CompareReport {
+            workspace_name: "clap".into(),
+            baseline: make_leg(
+                101,
+                1,
+                vec![
+                    "binary launch/crash failure: foo::bar exited None with 0 failed tests".into(),
+                ],
+            ),
+            accelerated: make_leg(
+                101,
+                1,
+                vec![
+                    "binary launch/crash failure: foo::bar exited None with 0 failed tests".into(),
+                ],
+            ),
+            parity: ParityStatus::Verified {
+                expected: 1214,
+                actual: 1214,
+            },
+        };
+        assert!(compare_failure_reason(&mixed_crash, 101, "").is_some());
     }
 }

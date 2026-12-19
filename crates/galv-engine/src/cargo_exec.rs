@@ -49,6 +49,18 @@ pub struct BinaryExecOutcome {
     pub identities: BTreeMap<String, TestOutcome>,
     pub exit_code: i32,
     pub failure_output: String,
+    /// Present when a binary exited non-zero without reporting any libtest test failure
+    /// (for example, dynamic-loader error, abort signal, or startup crash).
+    pub launch_crash: Option<String>,
+}
+
+pub const LAUNCH_CRASH_NOTE_PREFIX: &str = "binary launch/crash failure:";
+
+pub fn collect_launch_crashes(items: &[BinaryExecOutcome]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| item.launch_crash.clone())
+        .collect()
 }
 
 pub fn cargo_base_cmd(
@@ -481,9 +493,18 @@ pub fn run_single_binary(
     let mut exit_code = 0i32;
     let mut failure_output = String::new();
     let mut failure_snippet = None;
+    let mut launch_crash = None;
 
     if !out.status.success() {
         exit_code = out.status.code().unwrap_or(101);
+        if out.status.code().is_none() || (bin.is_harness && counts.failed == 0) {
+            launch_crash = Some(format!(
+                "{LAUNCH_CRASH_NOTE_PREFIX} {}::{} exited {:?} with 0 failed tests",
+                bin.package_name,
+                bin.target_name,
+                out.status.code()
+            ));
+        }
         failure_output.push_str(&format!(
             "--- failed: {}::{} ---\n",
             bin.package_name, bin.target_name
@@ -520,6 +541,7 @@ pub fn run_single_binary(
             identities,
             exit_code,
             failure_output,
+            launch_crash,
         },
         elapsed_ms,
         failure_snippet,
