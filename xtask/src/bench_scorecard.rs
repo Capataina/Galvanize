@@ -564,6 +564,7 @@ fn run_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn galv: {e}"))?;
+    #[cfg(unix)]
     let child_pid = child.id();
 
     let mut stdout_pipe = child
