@@ -22,7 +22,43 @@ pub const ENV_WRAPPER_MODE: &str = "GALV_WRAPPER_MODE";
 pub const ENV_LINKER_LOG: &str = "GALV_LINKER_LOG";
 pub const ENV_REAL_LINKER: &str = "GALV_REAL_LINKER";
 
+#[cfg(windows)]
+const LINKER_SHIM_NAME: &str = "galv-link-shim.exe";
+#[cfg(not(windows))]
 const LINKER_SHIM_NAME: &str = "galv-link-shim";
+
+/// Returns whether Galvanize should interpose `galv-link-shim` as the target linker.
+///
+/// On Windows MSVC, `rustc` locates `link.exe` via Visual Studio registry probing rather than
+/// `PATH`; overriding `CARGO_TARGET_<TRIPLE>_LINKER` without an explicit user-configured linker
+/// breaks native MSVC discovery (and `--zero-link` is Mach-O/ELF only). When a Windows user
+/// explicitly sets `CARGO_TARGET_<TRIPLE>_LINKER`, interposition remains enabled.
+pub fn supports_linker_shim(host_triple: &str) -> bool {
+    if !host_triple.contains("windows") {
+        return true;
+    }
+    env::var(linker_env_var_name(host_triple))
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Appends one synthetic [`LinkerTimingRecord`] directly (used on hosts where the linker shim
+/// is bypassed, such as Windows MSVC, so `binaries_linked` and `bytes_written` remain honest).
+pub fn append_linker_timing_record(log_path: &Path, duration_ms: u64, output_path: &Path) {
+    let output_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let record = LinkerTimingRecord {
+        start_ms: unix_epoch_ms(),
+        end_ms: unix_epoch_ms().saturating_add(duration_ms),
+        duration_ms,
+        output_path: Some(output_path.to_path_buf()),
+        output_bytes,
+    };
+    if let Ok(line) = serde_json::to_string(&record)
+        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
 
 /// Stable multi-call shim symlink under `target/galv/bin/`.
 #[derive(Debug, Clone)]
@@ -134,7 +170,8 @@ pub fn prepare_wrapper_shims(
     fs::create_dir_all(&bin_dir)?;
 
     let backing_exe = if exe_canon.starts_with(&target_canon) {
-        let staged = bin_dir.join("galv-self");
+        let self_name = format!("galv-self{}", env::consts::EXE_SUFFIX);
+        let staged = bin_dir.join(self_name);
         let tmp = bin_dir.join(format!(".galv-self-{}.tmp", std::process::id()));
         fs::copy(&exe_canon, &tmp)?;
         fs::rename(&tmp, &staged)?;
@@ -173,6 +210,11 @@ pub fn apply_linker_shim_env(
     host_triple: &str,
     linker_log: Option<&Path>,
 ) {
+    if !supports_linker_shim(host_triple) {
+        cmd.env_remove(ENV_LINKER_LOG).env_remove(ENV_REAL_LINKER);
+        clear_zero_link_env(cmd);
+        return;
+    }
     let var_name = linker_env_var_name(host_triple);
     let real_linker = env::var(&var_name).unwrap_or_else(|_| "cc".to_string());
     cmd.env(var_name, &shims.linker_shim)
@@ -235,6 +277,8 @@ pub fn extract_linker_output_path(args: &[String]) -> Option<PathBuf> {
             && !rest.is_empty()
         {
             return Some(PathBuf::from(rest));
+        } else if args[i].len() > 5 && args[i][..5].eq_ignore_ascii_case("/out:") {
+            return Some(PathBuf::from(&args[i][5..]));
         }
         i += 1;
     }
@@ -570,6 +614,12 @@ mod tests {
             extract_linker_output_path(&compact),
             Some(PathBuf::from("/tmp/bin2"))
         );
+
+        let msvc = vec!["/NOLOGO".into(), "/OUT:C:\\target\\demo.exe".into()];
+        assert_eq!(
+            extract_linker_output_path(&msvc),
+            Some(PathBuf::from("C:\\target\\demo.exe"))
+        );
     }
 
     #[test]
@@ -578,5 +628,8 @@ mod tests {
             linker_env_var_name("aarch64-apple-darwin"),
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"
         );
+        assert!(supports_linker_shim("aarch64-apple-darwin"));
+        assert!(supports_linker_shim("x86_64-unknown-linux-gnu"));
+        assert!(!supports_linker_shim("x86_64-pc-windows-msvc"));
     }
 }

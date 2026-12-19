@@ -100,7 +100,7 @@ pub fn render_run_report(report: &RunReport, opts: RenderOptions) -> String {
     lines.push(format!(
         "{} {} · {} · {}   {}",
         p.bold(&p.cyan("galv")),
-        p.dim("v0.1"),
+        p.dim(concat!("v", env!("CARGO_PKG_VERSION"))),
         p.bold(&report.workspace_name),
         p.cyan(&passes_str),
         status_badge,
@@ -156,7 +156,7 @@ pub fn render_compare_report(report: &CompareReport, opts: RenderOptions) -> Str
     lines.push(format!(
         "{} {} · {} · {}   {}",
         p.bold(&p.cyan("galv")),
-        p.dim("v0.1"),
+        p.dim(concat!("v", env!("CARGO_PKG_VERSION"))),
         p.bold(&report.workspace_name),
         p.cyan(&passes_str),
         format_compare_badge(report, &p),

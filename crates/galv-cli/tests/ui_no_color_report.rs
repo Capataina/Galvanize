@@ -28,7 +28,7 @@ fn renders_clean_no_color_terminal_output() {
         !stdout.contains("\x1b["),
         "NO_COLOR output contained ANSI escapes"
     );
-    assert!(stdout.contains("galv v0.1"));
+    assert!(stdout.contains(concat!("galv v", env!("CARGO_PKG_VERSION"))));
     assert!(stdout.contains("2/2 integration tests → 1 binary"));
     assert!(stdout.contains("3 passed"));
 }

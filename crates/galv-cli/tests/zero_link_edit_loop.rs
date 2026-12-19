@@ -38,11 +38,14 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
     let cold_report: RunReport = serde_json::from_slice(&cold.stdout).expect("valid cold JSON");
     assert_eq!(cold_report.counts.passed, 2);
     let cold_zl = cold_report.zero_link.expect("cold zero_link summary");
-    assert!(
-        (1..=2).contains(&cold_zl.sysroot_bundles_built),
-        "expected 1-2 shared sysroot bundles (test + optional bin), got: {cold_zl:?}"
-    );
-    assert!(cold_zl.sysroot_cache_hits >= 1);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert!(
+            (1..=2).contains(&cold_zl.sysroot_bundles_built),
+            "expected 1-2 shared sysroot bundles (test + optional bin), got: {cold_zl:?}"
+        );
+        assert!(cold_zl.sysroot_cache_hits >= 1);
+    }
     assert_eq!(cold_zl.fallbacks, 0);
 
     // 2. Edit integration test ONLY -> 0 bundles rebuilt (100% cache hit!).
@@ -74,6 +77,7 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
         te_zl.deps_bundles_built, 0,
         "editing tests/t1.rs must NOT rebuild Tier 2 deps bundle: {te_zl:?}"
     );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(te_zl.hot_links >= 1);
     assert_eq!(te_zl.fallbacks, 0);
 
@@ -107,6 +111,7 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
         le_zl.deps_bundles_built, 0,
         "editing src/lib.rs must NOT rebuild Tier 2 deps bundle: {le_zl:?}"
     );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(le_zl.hot_links >= 2);
     assert_eq!(le_zl.fallbacks, 0);
 

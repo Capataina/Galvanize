@@ -111,6 +111,7 @@ fn custom_global_allocator_receives_libstd_allocations() {
         .accelerated
         .zero_link
         .expect("expected ZeroLinkSummary");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(zl.hot_links >= 2, "expected >= 2 hot links, got {zl:?}");
     assert_eq!(zl.fallbacks, 0, "expected 0 static fallbacks, got {zl:?}");
 }

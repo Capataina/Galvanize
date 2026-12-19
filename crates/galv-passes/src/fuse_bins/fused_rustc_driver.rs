@@ -14,8 +14,8 @@ use galv_engine::{
     cargo_exec::{CompiledBinary, cargo_base_cmd, compile_standalone_tests},
     linker_timer::{
         CapturedRustcInvocation, ENV_LINKER_LOG, ENV_REAL_LINKER, PROBE_PRINT_ARG, WrapperShims,
-        apply_linker_shim_env, apply_zero_link_env, inherited_clean_env, linker_env_var_name,
-        parse_cargo_vv_rustc_line,
+        append_linker_timing_record, apply_linker_shim_env, apply_zero_link_env,
+        inherited_clean_env, linker_env_var_name, parse_cargo_vv_rustc_line, supports_linker_shim,
     },
 };
 
@@ -154,25 +154,37 @@ pub fn build_fused_shard_binaries(
         args.push(run_bin_path.to_string_lossy().to_string());
         args.push("-C".to_string());
         args.push(format!("incremental={}", inc_dir.display()));
-        args.push("-C".to_string());
-        args.push(format!("linker={}", shims.linker_shim.display()));
-
-        let real_linker = captured_linker
-            .filter(|l| Path::new(l) != shims.linker_shim)
-            .or_else(|| env::var(linker_env_var_name(host_triple)).ok())
-            .unwrap_or_else(|| "cc".to_string());
+        let use_shim = supports_linker_shim(host_triple);
+        if use_shim {
+            args.push("-C".to_string());
+            args.push(format!("linker={}", shims.linker_shim.display()));
+        } else if let Some(ref orig_linker) = captured_linker
+            && Path::new(orig_linker) != shims.linker_shim
+        {
+            args.push("-C".to_string());
+            args.push(format!("linker={orig_linker}"));
+        }
 
         let mut cmd = Command::new(&captured.rustc);
         cmd.args(&args)
             .current_dir(&captured.cwd)
             .env_clear()
-            .envs(&merged_env)
-            .env(ENV_LINKER_LOG, linker_log)
-            .env(ENV_REAL_LINKER, real_linker);
-        apply_zero_link_env(&mut cmd, zero_link_env);
+            .envs(&merged_env);
+        if use_shim {
+            let real_linker = captured_linker
+                .filter(|l| Path::new(l) != shims.linker_shim)
+                .or_else(|| env::var(linker_env_var_name(host_triple)).ok())
+                .unwrap_or_else(|| "cc".to_string());
+            cmd.env(ENV_LINKER_LOG, linker_log)
+                .env(ENV_REAL_LINKER, real_linker);
+            apply_zero_link_env(&mut cmd, zero_link_env);
+        }
 
         let out = cmd.output()?;
         if out.status.success() {
+            if !use_shim {
+                append_linker_timing_record(linker_log, 0, &run_bin_path);
+            }
             let mut runtime_env = BTreeMap::new();
             for (k, v) in &captured.env {
                 if k.starts_with("CARGO_") || k == "OUT_DIR" {

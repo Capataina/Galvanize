@@ -64,6 +64,7 @@ fn zero_link_composes_with_fuse_bins_and_skips_release_profile() {
         .accelerated
         .zero_link
         .expect("expected ZeroLinkSummary in composed run");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(zl.hot_links >= 1);
     assert_eq!(zl.fallbacks, 0);
 

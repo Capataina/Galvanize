@@ -50,7 +50,7 @@ pub fn render_matrix_report(report: &MatrixReport, opts: RenderOptions) -> Strin
     lines.push(format!(
         "{} {} · {} · {} ({} tests · {mode_label})",
         p.bold(&p.cyan("galv")),
-        p.dim("v0.2"),
+        p.dim(concat!("v", env!("CARGO_PKG_VERSION"))),
         p.bold("matrix"),
         p.bold(&report.workspace_name),
         report.total_tests,
