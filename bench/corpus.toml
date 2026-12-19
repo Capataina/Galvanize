@@ -23,28 +23,28 @@ rev = "275db34ea9ac56b0f07bba784ab77a535bb492cc"
 features = ["derive", "cargo", "env"]
 top = 6
 
-# 5. Serialization + macro-heavy integration & unit mix
+# 4. Serialization + macro-heavy integration & unit mix
 [[repo]]
 name = "serde_json"
 url = "https://github.com/serde-rs/json.git"
 rev = "fb0e0849a5f39efdf2847519d762fd130ec9f290"
 top = 6
 
-# 6. Multi-crate CLI workspace with CARGO_BIN_EXE_* subprocess tests + regex/SIMD
+# 5. Multi-crate CLI workspace with CARGO_BIN_EXE_* subprocess tests + regex/SIMD
 [[repo]]
 name = "ripgrep"
 url = "https://github.com/BurntSushi/ripgrep.git"
 rev = "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
 top = 6
 
-# 7. Deep async trait generics + tower/hyper web service workspace
+# 6. Deep async trait generics + tower/hyper web service workspace
 [[repo]]
 name = "axum"
 url = "https://github.com/tokio-rs/axum.git"
 rev = "b04b2988591c79793d964ebdac2b50e88eccc648"
 top = 6
 
-# 8. Offline HTTP/1+2 networking library (zero external internet flake)
+# 7. Offline HTTP/1+2 networking library (zero external internet flake)
 [[repo]]
 name = "hyper"
 url = "https://github.com/hyperium/hyper.git"
@@ -52,7 +52,7 @@ rev = "2a6eef70dfab92c47225e7ed66a22800de2b9ee0"
 features = ["full"]
 top = 6
 
-# 9. Work-stealing thread-pool & data-parallelism stress tests (TLS/MT parity)
+# 8. Work-stealing thread-pool & data-parallelism stress tests (TLS/MT parity)
 [[repo]]
 name = "rayon"
 url = "https://github.com/rayon-rs/rayon.git"

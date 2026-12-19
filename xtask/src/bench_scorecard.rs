@@ -38,6 +38,7 @@ pub enum BenchPassMode {
     FuseBins,
     ZeroLink,
     Both,
+    All,
     MatrixCold,
     MatrixBoth,
 }
@@ -196,6 +197,7 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         BenchPassMode::FuseBins => "galv --fuse-bins --compare",
         BenchPassMode::ZeroLink => "galv --zero-link --compare",
         BenchPassMode::Both => "galv --fuse-bins --zero-link --compare",
+        BenchPassMode::All => "galv --fuse-bins --zero-link --stream --compare",
         BenchPassMode::MatrixCold => "galv matrix --mode cold",
         BenchPassMode::MatrixBoth => "galv matrix --mode both",
     };
@@ -229,6 +231,16 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         }
         BenchPassMode::Both => {
             cmd.args(["test", "--fuse-bins", "--zero-link", "--compare", "--json"]);
+        }
+        BenchPassMode::All => {
+            cmd.args([
+                "test",
+                "--fuse-bins",
+                "--zero-link",
+                "--stream",
+                "--compare",
+                "--json",
+            ]);
         }
         BenchPassMode::MatrixCold => {
             cmd.args(["matrix", "--mode", "cold", "--json"]);
