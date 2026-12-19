@@ -391,7 +391,7 @@ impl EnginePass for FuseBinsPass {
                         }
 
                         if !plan.needs_fusion() {
-                            let remaining: Vec<TargetInfo> = plan.fusable.drain(..).collect();
+                            let remaining: Vec<TargetInfo> = std::mem::take(&mut plan.fusable);
                             let standalone = compile_standalone_tests(
                                 opts,
                                 all_selected_slice,

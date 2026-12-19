@@ -15,7 +15,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Capataina/Galvanize"
-homepage = "https://github.com/Capataina/Galvanize"
+homepage = "https://capataina.dev/galvanize/"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
