@@ -468,7 +468,7 @@ pub fn sha256_hex(chunks: &[&[u8]]) -> String {
         0x5be0cd19,
     ];
 
-    for block in data.chunks_exact(64) {
+    for block in data.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

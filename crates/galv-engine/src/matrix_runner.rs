@@ -103,10 +103,11 @@ pub fn select_matrix_winner(cells: &[MatrixCell], prefer_edit: bool) -> (String,
         .filter(|c| match c.status {
             MatrixCellStatus::Reference => true,
             MatrixCellStatus::Passed => {
-                // If `--zero-link` was requested alone and passed through every link with zero
-                // dynamic hot links, do not crown it over baseline on timing noise.
-                !(c.passes == [PassId::ZeroLink]
-                    && c.zero_link.as_ref().is_some_and(|zl| zl.hot_links == 0))
+                // Disqualify any cell requesting `--zero-link` when zero dynamic hot links ran
+                // (e.g. Windows static pass-through or `+crt-static`), so `galv.toml` never saves
+                // an inactive `zero-link` pass on timing noise.
+                !(c.passes.contains(&PassId::ZeroLink)
+                    && c.zero_link.as_ref().is_none_or(|zl| zl.hot_links == 0))
             }
             MatrixCellStatus::ParityMismatch | MatrixCellStatus::Error => false,
         })
@@ -506,10 +507,26 @@ mod tests {
             ),
             edit_wall_ms: Some(1100),
             status: MatrixCellStatus::Passed,
+            zero_link: Some(galv_core::run_metrics::ZeroLinkSummary {
+                hot_links: 4,
+                ..Default::default()
+            }),
+            ..base.clone()
+        };
+        let faster_noop_zero_link = MatrixCell {
+            label: "--fuse-bins --zero-link".into(),
+            passes: vec![PassId::FuseBins, PassId::ZeroLink],
+            timings: galv_core::run_metrics::PhaseTimings::from_phases(120, 60, 120, 240, 3_000, 2),
+            edit_wall_ms: Some(180),
+            status: MatrixCellStatus::Passed,
+            zero_link: None,
             ..base.clone()
         };
 
-        let (label, passes) = select_matrix_winner(&[base, faster_but_broken, slower_safe], true);
+        let (label, passes) = select_matrix_winner(
+            &[base, faster_but_broken, slower_safe, faster_noop_zero_link],
+            true,
+        );
         assert_eq!(label, "baseline (cargo test)");
         assert!(passes.is_empty());
     }

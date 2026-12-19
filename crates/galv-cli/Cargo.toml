@@ -1,5 +1,6 @@
 [package]
 name = "galv"
+default-run = "galv"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +15,10 @@ categories = ["development-tools::cargo-plugins", "development-tools::testing", 
 [[bin]]
 name = "galv"
 path = "src/main.rs"
+
+[[bin]]
+name = "cargo-galv"
+path = "src/bin/cargo-galv.rs"
 
 [dependencies]
 clap.workspace = true
