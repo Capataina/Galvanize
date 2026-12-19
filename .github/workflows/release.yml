@@ -76,6 +76,7 @@ jobs:
           PKG="galv-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/galv" "dist/${PKG}/galv"
+          cp "target/${{ matrix.target }}/release/cargo-galv" "dist/${PKG}/cargo-galv"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
       - name: Package zip archive (Windows)
@@ -87,6 +88,7 @@ jobs:
           $Pkg = "galv-$Tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$Pkg" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/galv.exe" "dist/$Pkg/galv.exe"
+          Copy-Item "target/${{ matrix.target }}/release/cargo-galv.exe" "dist/$Pkg/cargo-galv.exe"
           Copy-Item "README.md","LICENSE-MIT","LICENSE-APACHE" "dist/$Pkg/"
           Compress-Archive -Path "dist/$Pkg" -DestinationPath "dist/$Pkg.zip" -Force
       - uses: actions/upload-artifact@v4

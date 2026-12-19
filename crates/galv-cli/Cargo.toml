@@ -15,6 +15,10 @@ categories = ["development-tools::cargo-plugins", "development-tools::testing", 
 name = "galv"
 path = "src/main.rs"
 
+[[bin]]
+name = "cargo-galv"
+path = "src/bin/cargo-galv.rs"
+
 [dependencies]
 clap.workspace = true
 galv-core.workspace = true

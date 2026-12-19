@@ -29,18 +29,21 @@ cargo binstall galv
 
 # Or build from crates.io (Rust 1.85+)
 cargo install galv
+
+# Optional: install the coding-agent skill (Claude Code, Codex, Cursor, OpenCode, Antigravity)
+npx skills add Capataina/Galvanize
 ```
 
-Prebuilt `.tar.gz` / `.zip` archives with `SHA256SUMS.txt` are also published on every tag under [GitHub Releases](https://github.com/Capataina/Galvanize/releases).
+Prebuilt `.tar.gz` / `.zip` archives with `SHA256SUMS.txt` (bundling both `galv` and the `cargo-galv` Cargo subcommand) are also published on every tag under [GitHub Releases](https://github.com/Capataina/Galvanize/releases). Both `galv <cmd>` and `cargo galv <cmd>` work identically:
 
 ```sh
 # 1. Benchmark all 2^N pass combinations against vanilla `cargo test`,
 #    verify 100% per-test parity, and save the fastest winner to `galv.toml`
 galv matrix --save
 
-# 2. Run tests using your saved `galv.toml` defaults (or pick passes explicitly)
+# 2. Run tests using your saved `galv.toml` defaults (or via `cargo galv test`)
 galv test
-galv test --fuse-bins --zero-link --stream
+cargo galv test --fuse-bins --zero-link --stream
 
 # 3. Accelerate `cargo build` and `cargo run` dev loops directly
 galv build --zero-link
@@ -55,7 +58,7 @@ All generated artifacts, shims, incremental caches, and comparison target dirs l
 ### What `--compare` Looks Like
 
 ```text
-galv v0.3.2 · Galvanize · --fuse-bins --zero-link --stream   ✓ 68/68 tests · exact parity
+galv v0.3.3 · Galvanize · --fuse-bins --zero-link --stream   ✓ 77/77 tests · exact parity
 
 Speedup   3.18× faster  (-35.5s)
   cargo test   ████████████████████████████████████    51.7s
@@ -140,7 +143,7 @@ Rust's static ahead-of-time (AOT) compilation model produces ideal production bi
 3. **Zero test-result memoization:** Cargo re-runs every test on every edit because it cannot prove purity from source code alone.
 4. **Isolation vs. speed trade-off:** Process-per-test runners pay full OS spawn overhead per test, while microVM snapshotters require `/dev/kvm` (unavailable on standard GitHub Actions `ubuntu-latest` runners).
 
-### Live Passes (`v0.3.2`)
+### Live Passes (`v0.3.3`)
 
 - **Pass #1 — Adaptive sharded binary fusion (`--fuse-bins`, `--fuse-shards auto|N`):** AST-audits every `tests/*.rs` file (including nested inline `mod support { pub mod ...; }` and `#[path = "..."]` helpers plus Cargo feature resolution), packs compatible targets via size-balanced LPT sharding into `1–4` shards, and compiles them with unified workspace features + per-shard `-C incremental`. Automatically isolates `#![no_std]`, `harness = false`, `#[global_allocator]`, `#[ctor]`/`#[dtor]`, `#[serial]`, `std::env` mutators, panic hooks, loggers, Unix signals, and `tokio::process`; Layer-2 surgical re-verification catches hidden third-party global singletons at runtime and caches them in `target/galv/auto-isolate.json`.
 - **Pass #2 — Two-tier zero-link (`--zero-link` for `build`, `run`, `test`):** Replaces redundant per-target static linking with a cached `libgalv_sysroot` + lock-indexed superset/residual `libgalv_deps` `.dylib`/`.so` layer (`deps_index.json` under `.deps-index.lock`, reusing existing bundles when residual is `0`, coverage `>=75%`, or `>=60% && <=64 MB`), keeping upward-closed hot workspace crates on the fast thin link line and failing closed to standard static linking on unsupported targets or `--release`.
@@ -173,12 +176,12 @@ Rust's static ahead-of-time (AOT) compilation model produces ideal production bi
 | 1 | `--fuse-bins` | **Live (`v0.1.0`)** | `test` | Consolidates compatible `tests/*.rs` into adaptive size-balanced shadow shards under `target/galv/` |
 | 2 | `--zero-link` | **Live (`v0.2.0`)** | `build`, `run`, `test` | Splits static links into 2-tier `libgalv_sysroot` + superset-reused `libgalv_deps` bundles + fast hot links |
 | 3 | `--stream` | **Live (`v0.3.0`)** | `test` | Two-gear DAG build/test streaming (`BinEnvGate`, fail-fast + LPT `stream-history.json`, overlapped doctests) |
-| 4 | `--memoize` | Planned ([`#5`](https://github.com/Capataina/Galvanize/issues/5)) | `test` | Fail-closed function IR-hash + coverage + syscall proof cache in `target/galv/proof.db` |
-| 5 | `--mmu-rollback` | Planned ([`#6`](https://github.com/Capataina/Galvanize/issues/6)) | `test` | Hardware dirty-page undo log (`userfaultfd`/`mprotect`) for in-process test isolation |
-| 6 | `--hot-patch` | Planned ([`#7`](https://github.com/Capataina/Galvanize/issues/7)) | `run` | Live function machine-code swap for sub-second `cargo run` reloads |
+| 4 | `--memoize` | Next ([`#5`](https://github.com/Capataina/Galvanize/issues/5)) | `test` | Fail-closed function IR-hash + coverage + syscall proof cache in `target/galv/proof.db` |
+| 5 | `--hot-patch` | Planned ([`#7`](https://github.com/Capataina/Galvanize/issues/7)) | `run` | Live function machine-code swap for sub-second `cargo run` reloads preserving live sockets |
+| 6 | `--mmu-rollback` | Planned ([`#6`](https://github.com/Capataina/Galvanize/issues/6)) | `test` | Hardware dirty-page undo log (`userfaultfd`/`mprotect`) for in-process test isolation |
 | 7 | `--warp-time` | Planned ([`#8`](https://github.com/Capataina/Galvanize/issues/8)) | `test` | Opt-in virtual-clock fast-forward when all threads are timer-quiescent |
 
-Orchestration & distribution milestones tracked in [`#10`](https://github.com/Capataina/Galvanize/issues/10) (`galv init`), [`#11`](https://github.com/Capataina/Galvanize/issues/11) (`galv optimise`), [`#14`](https://github.com/Capataina/Galvanize/issues/14) (Homebrew tap & GitHub Actions), and [`#15`](https://github.com/Capataina/Galvanize/issues/15) (ecosystem packaging).
+Orchestration & CI integration milestones (strictly 100% Cargo-scoped) follow priority order: [`#14`](https://github.com/Capataina/Galvanize/issues/14) (`setup-galv` persisting `target/galv/` across CI runs), [`#10`](https://github.com/Capataina/Galvanize/issues/10) (`galv init` repo & `--global` `.cargo/config.toml` shims + overlapped `galv test --clippy`), [`#11`](https://github.com/Capataina/Galvanize/issues/11) (`galv optimise`), and [`#15`](https://github.com/Capataina/Galvanize/issues/15) (ecosystem packaging).
 
 ---
 
