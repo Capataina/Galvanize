@@ -102,3 +102,52 @@ fn supports_positional_filter_no_run_sharding_and_target_tmpdir() {
         serde_json::from_slice(&no_run.stdout).expect("valid no-run JSON");
     assert_eq!(no_run_report.counts.total_accounted(), 0);
 }
+
+#[test]
+fn proc_macro_crate_unit_tests_resolve_sysroot_dylibs_without_manual_env() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"pm_unit_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn id_macro(input: TokenStream) -> TokenStream {
+    input
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proc_macro_helper_logic_runs() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+"#,
+    )
+    .expect("write src/lib.rs");
+
+    let out = common::run_galv(
+        dir.path(),
+        &["test", "--zero-link", "--stream", "--compare", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "proc-macro unit test run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cmp: galv_core::run_metrics::CompareReport =
+        serde_json::from_slice(&out.stdout).expect("valid compare JSON");
+    assert_eq!(cmp.baseline.exit_code, 0);
+    assert_eq!(cmp.accelerated.exit_code, 0);
+    assert_eq!(cmp.baseline.counts.passed, 1);
+    assert_eq!(cmp.accelerated.counts.passed, 1);
+    assert!(!cmp.parity.is_mismatch());
+}
