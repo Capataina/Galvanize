@@ -101,10 +101,17 @@ mod tests {
         cmp.accelerated.passes,
         vec![PassId::FuseBins, PassId::ZeroLink, PassId::Stream]
     );
-    let zl = cmp.accelerated.zero_link.expect("expected ZeroLinkSummary");
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert!(zl.hot_links >= 1);
-    assert_eq!(zl.fallbacks, 0);
+    {
+        let zl = cmp.accelerated.zero_link.expect("expected ZeroLinkSummary");
+        assert!(zl.hot_links >= 1);
+        assert_eq!(zl.fallbacks, 0);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(
+        cmp.accelerated.zero_link.is_none(),
+        "expected --zero-link to pass through cleanly on unsupported host"
+    );
 
     let st = cmp.accelerated.stream.expect("expected StreamSummary");
     assert!(st.binaries_streamed >= 2);
