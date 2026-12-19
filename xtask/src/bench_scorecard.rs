@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,13 @@ pub struct RepoSpec {
     #[serde(default)]
     pub all_features: bool,
     #[serde(default)]
+    pub no_default_features: bool,
+    #[serde(default)]
     pub features: Vec<String>,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub integration_only: bool,
     pub top: Option<usize>,
@@ -96,7 +103,10 @@ pub fn repo_spec_from_ad_hoc(target: &str, all_features: bool, features: Vec<Str
             rev: None,
             path: Some(path_candidate),
             all_features,
+            no_default_features: false,
             features,
+            packages: Vec::new(),
+            env: BTreeMap::new(),
             integration_only: false,
             top: None,
             timeout_secs: None,
@@ -115,7 +125,10 @@ pub fn repo_spec_from_ad_hoc(target: &str, all_features: bool, features: Vec<Str
             rev: None,
             path: None,
             all_features,
+            no_default_features: false,
             features,
+            packages: Vec::new(),
+            env: BTreeMap::new(),
             integration_only: false,
             top: None,
             timeout_secs: None,
@@ -161,7 +174,10 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
     let disc_opts = DiscoveryOptions {
         top,
         all_features: spec.all_features,
+        no_default_features: spec.no_default_features,
         features: spec.features.clone(),
+        packages: spec.packages.clone(),
+        env: spec.env.clone(),
         skip_preflight: cfg.skip_preflight,
     };
 
@@ -250,12 +266,16 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         }
     }
     cmd.current_dir(&repo_dir)
+        .envs(&spec.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     for pkg in &discovery.selected {
         cmd.arg("-p").arg(&pkg.name);
+    }
+    if spec.no_default_features {
+        cmd.arg("--no-default-features");
     }
     if spec.all_features {
         cmd.arg("--all-features");
@@ -336,6 +356,15 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
                             .cloned()
                             .collect::<Vec<_>>()
                             .join("; ")
+                    ))
+                } else if report.baseline.exit_code != 0 || report.accelerated.exit_code != 0 {
+                    let tail = stderr_tail(&stderr, 20);
+                    if !tail.is_empty() {
+                        eprintln!("[bench] {} non-zero exit stderr:\n{tail}", spec.name);
+                    }
+                    Some(format!(
+                        "non-zero test exit (baseline={}, accelerated={}): {tail}",
+                        report.baseline.exit_code, report.accelerated.exit_code
                     ))
                 } else {
                     None
@@ -998,5 +1027,34 @@ mod tests {
         let spec = repo_spec_from_ad_hoc("https://github.com/tokio-rs/tokio.git", true, vec![]);
         assert_eq!(spec.name, "tokio");
         assert!(spec.all_features);
+    }
+
+    #[test]
+    fn workspace_corpus_manifest_parses_all_pinned_repos() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives under workspace root");
+        let corpus = load_corpus(&workspace_root.join("bench").join("corpus.toml"))
+            .expect("bench/corpus.toml must parse cleanly");
+        assert_eq!(corpus.repos.len(), 12);
+
+        let diesel = corpus
+            .repos
+            .iter()
+            .find(|r| r.name == "diesel")
+            .expect("diesel must be present in corpus.toml");
+        assert!(diesel.no_default_features);
+        assert!(!diesel.packages.is_empty());
+        assert_eq!(
+            diesel.env.get("SQLITE_DATABASE_URL").map(String::as_str),
+            Some(":memory:")
+        );
+
+        let datafusion = corpus
+            .repos
+            .iter()
+            .find(|r| r.name == "datafusion")
+            .expect("datafusion must be present in corpus.toml");
+        assert!(!datafusion.packages.is_empty());
     }
 }

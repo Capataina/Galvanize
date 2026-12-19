@@ -209,7 +209,9 @@ fn run_bench(args: BenchArgs) -> i32 {
             return true;
         }
         if let Some(cmp) = &r.compare {
-            return cmp.parity.is_mismatch() || cmp.baseline.exit_code != cmp.accelerated.exit_code;
+            return cmp.parity.is_mismatch()
+                || cmp.baseline.exit_code != 0
+                || cmp.accelerated.exit_code != 0;
         }
         if let Some(matrix) = &r.matrix {
             return matrix.cells.iter().any(|c| {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::process::Command;
 
@@ -16,7 +17,10 @@ const EXCLUDED_DIR_NAMES: &[&str] = &[
 pub struct DiscoveryOptions {
     pub top: Option<usize>,
     pub all_features: bool,
+    pub no_default_features: bool,
     pub features: Vec<String>,
+    pub packages: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub skip_preflight: bool,
 }
 
@@ -77,6 +81,53 @@ pub fn discover_bench_targets(
         .selected_packages(&[], true)
         .map_err(|e| format!("failed to list workspace members: {e}"))?;
     let workspace_members_total = all_members.len();
+    let preflight_target_dir = graph.galv_dir().join("preflight-target");
+
+    if !opts.packages.is_empty() {
+        let mut pinned_plans = Vec::with_capacity(opts.packages.len());
+        let mut pkg_specs = Vec::with_capacity(opts.packages.len());
+        for wanted in &opts.packages {
+            let Some(pkg) = all_members.iter().copied().find(|p| &p.name == wanted) else {
+                return Err(format!(
+                    "pinned corpus package `{wanted}` not found in workspace `{}`",
+                    graph.display_name()
+                ));
+            };
+            pkg_specs.push(pkg.cargo_pkg_spec());
+            pinned_plans.push(audit_package_tests_with_features(
+                pkg,
+                &[],
+                opts.all_features,
+                opts.no_default_features,
+                &opts.features,
+            ));
+        }
+
+        if !opts.skip_preflight {
+            // Preflight all pinned packages in a single Cargo invocation so workspace-qualified
+            // feature selectors like `diesel_derives/sqlite` validate against the full package set.
+            host_preflight_packages(repo_dir, &pkg_specs, opts, &preflight_target_dir)?;
+        }
+
+        let selected: Vec<SelectedCrate> = pinned_plans
+            .iter()
+            .map(|plan| SelectedCrate {
+                name: plan.package.name.clone(),
+                fusable_bins: plan.fusable.len(),
+                total_integration_bins: plan.total_integration_tests(),
+            })
+            .collect();
+        let count = selected.len();
+        return Ok(DiscoveryPlan {
+            workspace_name: graph.display_name(),
+            workspace_members_total,
+            core_members_scanned: count,
+            eligible_crates_total: count,
+            selected,
+            skipped: Vec::new(),
+            is_control_fallback: false,
+        });
+    }
 
     let core_members: Vec<&PackageInfo> = all_members
         .into_iter()
@@ -87,7 +138,13 @@ pub fn discover_bench_targets(
     let mut audited: Vec<PackageFusePlan> = core_members
         .iter()
         .map(|pkg| {
-            audit_package_tests_with_features(pkg, &[], opts.all_features, false, &opts.features)
+            audit_package_tests_with_features(
+                pkg,
+                &[],
+                opts.all_features,
+                opts.no_default_features,
+                &opts.features,
+            )
         })
         .collect();
 
@@ -115,7 +172,6 @@ pub fn discover_bench_targets(
     }
 
     let eligible_crates_total = candidates.len();
-    let preflight_target_dir = graph.galv_dir().join("preflight-target");
 
     let mut selected = Vec::new();
     let mut skipped = Vec::new();
@@ -128,9 +184,9 @@ pub fn discover_bench_targets(
         }
 
         if !opts.skip_preflight
-            && let Err(reason) = host_preflight_crate(
+            && let Err(reason) = host_preflight_packages(
                 repo_dir,
-                &plan.package.cargo_pkg_spec(),
+                &[plan.package.cargo_pkg_spec()],
                 opts,
                 &preflight_target_dir,
             )
@@ -161,20 +217,25 @@ pub fn discover_bench_targets(
     })
 }
 
-fn host_preflight_crate(
+fn host_preflight_packages(
     repo_dir: &Path,
-    package_name: &str,
+    package_specs: &[String],
     opts: &DiscoveryOptions,
     preflight_target_dir: &Path,
 ) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.arg("check")
         .arg("--tests")
-        .arg("-p")
-        .arg(package_name)
         .current_dir(repo_dir)
-        .env("CARGO_TARGET_DIR", preflight_target_dir);
+        .env("CARGO_TARGET_DIR", preflight_target_dir)
+        .envs(&opts.env);
 
+    for pkg_spec in package_specs {
+        cmd.arg("-p").arg(pkg_spec);
+    }
+    if opts.no_default_features {
+        cmd.arg("--no-default-features");
+    }
     if opts.all_features {
         cmd.arg("--all-features");
     }

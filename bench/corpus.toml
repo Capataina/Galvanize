@@ -1,6 +1,6 @@
-# Pinned 10-repo offline-deterministic Rust archetype corpus for `just bench` / `just bench-matrix`.
-# Zero manual crate lists: `xtask` auto-discovers applicable crates via
-# `galv-core` + `galv-passes` + host preflight.
+# Pinned 12-repo offline-deterministic Rust archetype corpus for `just bench` / `just bench-matrix`.
+# Generic auto-discovery runs by default via `galv-core` + `galv-passes` + host preflight;
+# repos with external DB backends or git-submodule test data pin offline-safe `packages`/`env`.
 
 # 1. Self-dogfood 5-crate CLI workspace + E2E subprocess fixtures
 [[repo]]
@@ -75,3 +75,46 @@ rev = "c0187b1b035d88c25f42d1fc3e60011791ad8196"
 features = ["full"]
 top = 6
 timeout_secs = 600
+
+# 11. Proc-macro heavy ORM (bundled in-memory SQLite, exercises sysroot dylib loading + doctests)
+[[repo]]
+name = "diesel"
+url = "https://github.com/diesel-rs/diesel.git"
+rev = "f9e730dd731db1c07038faa2f43f2987e6b16149"
+no_default_features = true
+features = [
+  "diesel/sqlite",
+  "diesel/extras",
+  "diesel_derives/sqlite",
+  "migrations_macros/sqlite",
+  "diesel_migrations/sqlite",
+  "diesel-dynamic-schema/sqlite",
+  "libsqlite3-sys/bundled",
+]
+packages = [
+  "diesel",
+  "diesel_derives",
+  "diesel_migrations",
+  "migrations_macros",
+  "diesel-dynamic-schema",
+  "dsl_auto_type",
+  "diesel_table_macro_syntax",
+  "sqlstate",
+]
+env = { SQLITE_DATABASE_URL = ":memory:" }
+timeout_secs = 600
+
+# 12. Large Arrow/SQL query engine workspace (7,600+ tests, heavy link + long-tail straggler)
+[[repo]]
+name = "datafusion"
+url = "https://github.com/apache/datafusion.git"
+rev = "f2f84e546087243cfdf8517e75af6b9a299f0a10"
+packages = [
+  "datafusion-sql",
+  "datafusion-optimizer",
+  "datafusion-physical-plan",
+  "datafusion-physical-expr",
+  "datafusion-expr",
+  "datafusion-functions-aggregate",
+]
+timeout_secs = 900
