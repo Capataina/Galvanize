@@ -352,6 +352,7 @@ fn capture_carrier_invocation(
     target_dir_override: Option<&Path>,
 ) -> Result<CapturedRustcInvocation, EngineError> {
     let mut cmd = cargo_base_cmd(opts, "rustc", target_dir_override);
+    cmd.env("CARGO_TERM_COLOR", "never");
     cmd.arg("-p")
         .arg(pkg.cargo_pkg_spec())
         .arg("--test")

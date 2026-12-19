@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -352,10 +353,39 @@ fn parse_running_block(inner: &str, cwd: &Path) -> Option<CapturedRustcInvocatio
     })
 }
 
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[1m\x1b[92mRunning\x1b[0m` emitted when
+/// `CARGO_TERM_COLOR=always` is set in CI such as GitHub Actions' `dtolnay/rust-toolchain`).
+/// Returns `Cow::Borrowed` with zero allocation when no ESC byte is present.
+fn strip_ansi_escapes(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
 /// Parses the `Running \`[KEY=VAL ...] rustc ... --print=crate-name\`` block emitted by
 /// `cargo rustc -vv -- --print=crate-name`.
 pub fn parse_cargo_vv_rustc_line(stderr: &str, cwd: &Path) -> Option<CapturedRustcInvocation> {
-    let matched = extract_running_blocks(stderr)
+    let clean = strip_ansi_escapes(stderr);
+    let matched = extract_running_blocks(&clean)
         .into_iter()
         .rfind(|inner| inner.contains(PROBE_PRINT_ARG))?;
     parse_running_block(matched, cwd)
@@ -367,7 +397,8 @@ pub fn parse_all_cargo_vv_rustc_invocations(
     stderr: &str,
     cwd: &Path,
 ) -> Vec<CapturedRustcInvocation> {
-    extract_running_blocks(stderr)
+    let clean = strip_ansi_escapes(stderr);
+    extract_running_blocks(&clean)
         .into_iter()
         .filter_map(|inner| parse_running_block(inner, cwd))
         .filter(|cap| {
@@ -502,6 +533,20 @@ mod tests {
             Some("Utilities to work with `Stream` and `tokio`.\n")
         );
         assert_eq!(captured_crate_name(&cap), Some("async_send_sync"));
+
+        let all = parse_all_cargo_vv_rustc_invocations(stderr, Path::new("/repo"));
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn parses_ansi_colored_cargo_vv_running_lines() {
+        let stderr = "\x1b[1m\x1b[92m   Compiling\x1b[0m demo v0.1.0\n\
+\x1b[1m\x1b[92m     Running\x1b[0m `CARGO=/usr/bin/cargo rustc --crate-name t1 --edition=2024 tests/t1.rs --test --print=crate-name`\n";
+
+        let cap =
+            parse_cargo_vv_rustc_line(stderr, Path::new("/repo")).expect("parsed colored line");
+        assert_eq!(cap.rustc, PathBuf::from("rustc"));
+        assert_eq!(captured_crate_name(&cap), Some("t1"));
 
         let all = parse_all_cargo_vv_rustc_invocations(stderr, Path::new("/repo"));
         assert_eq!(all.len(), 1);
