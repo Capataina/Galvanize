@@ -1418,7 +1418,21 @@ fn promote_hidden_rust_alloc_symbols(
 }
 
 fn is_rust_alloc_hook_symbol(sym: &str) -> bool {
-    sym.contains("__rust_alloc") || sym.contains("__rust_dealloc") || sym.contains("__rust_realloc")
+    // Cover both exported allocator shim hooks (`__rust_*`) and their `STV_HIDDEN` undefined
+    // references into `libstd` (`__rdl_*` / `__rg_*` — emitted on Linux ELF Rust 1.95+ as
+    // `GLOBAL HIDDEN UND`, which GNU `ld` forbids resolving against `libgalv_sysroot.so`).
+    sym.contains("__rust_alloc")
+        || sym.contains("__rust_dealloc")
+        || sym.contains("__rust_realloc")
+        || sym.contains("__rdl_alloc")
+        || sym.contains("__rdl_dealloc")
+        || sym.contains("__rdl_realloc")
+        || sym.contains("__rdl_oom")
+        || sym.contains("__rg_alloc")
+        || sym.contains("__rg_dealloc")
+        || sym.contains("__rg_realloc")
+        || sym.contains("__rg_oom")
+        || sym.contains("__rust_no_alloc_shim_is_unstable")
 }
 
 /// Clears `N_PEXT` (`0x10`) on hidden Rust allocator hook symbols in a 64-bit little-endian Mach-O object.
@@ -1877,5 +1891,25 @@ mod tests {
             classify_invocation(&with_linkme, PlatformLinker::MacOsMachO, &ws, &ex, None),
             LinkPlan::PassThrough { .. }
         ));
+    }
+
+    #[test]
+    fn recognizes_linux_elf_rdl_and_rg_allocator_shim_symbols() {
+        for sym in [
+            "_RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc",
+            "_RNvCs6dWlJzLIJ2Z_7___rustc11___rdl_alloc",
+            "_RNvCs6dWlJzLIJ2Z_7___rustc13___rdl_dealloc",
+            "_RNvCs6dWlJzLIJ2Z_7___rustc13___rdl_realloc",
+            "_RNvCs6dWlJzLIJ2Z_7___rustc18___rdl_alloc_zeroed",
+            "_RNvCs6dWlJzLIJ2Z_7___rustc25___rdl_alloc_error_handler",
+            "__rg_oom",
+            "__rust_no_alloc_shim_is_unstable_v2",
+        ] {
+            assert!(
+                is_rust_alloc_hook_symbol(sym),
+                "expected allocator hook match for {sym}"
+            );
+        }
+        assert!(!is_rust_alloc_hook_symbol("_RNvCsf7CgHnwZN_2t14main"));
     }
 }
