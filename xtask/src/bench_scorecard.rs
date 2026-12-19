@@ -322,6 +322,10 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         Ok((exit_code, stdout, stderr)) => match serde_json::from_str::<CompareReport>(&stdout) {
             Ok(report) => {
                 let error = if report.parity.is_mismatch() {
+                    let tail = stderr_tail(&stderr, 20);
+                    if !tail.is_empty() {
+                        eprintln!("[bench] {} mismatch stderr:\n{tail}", spec.name);
+                    }
                     Some(format!(
                         "parity mismatch (exit {exit_code}): {}",
                         report

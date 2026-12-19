@@ -329,7 +329,7 @@ pub fn extract_running_blocks(stderr: &str) -> Vec<&str> {
                     j += 1;
                 } else {
                     match b {
-                        b'\'' if !is_windows_cmd => {
+                        b'\'' => {
                             in_single = true;
                             j += 1;
                         }
@@ -455,27 +455,33 @@ fn find_cmd_env_separator(s: &str) -> Option<usize> {
 }
 
 /// Windows command-line tokenizer preserving literal backslashes in paths while handling
-/// double-quoted arguments and `\"` escapes as emitted by Cargo on Windows.
+/// both single-quoted (`'clap=D:\...\libclap.rlib'` emitted by Cargo's `shell_escape`)
+/// and double-quoted arguments with `\"` escapes.
 fn windows_cmd_split(input: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
+    let mut in_single = false;
     let mut in_double = false;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match ch {
-            ' ' | '\t' | '\n' | '\r' if !in_double => {
+            ' ' | '\t' | '\n' | '\r' if !in_single && !in_double => {
                 if in_token {
                     tokens.push(std::mem::take(&mut current));
                     in_token = false;
                 }
             }
-            '"' => {
+            '\'' if !in_double => {
+                in_token = true;
+                in_single = !in_single;
+            }
+            '"' if !in_single => {
                 in_token = true;
                 in_double = !in_double;
             }
-            '\\' => {
+            '\\' if !in_single => {
                 in_token = true;
                 if chars.peek() == Some(&'"') {
                     chars.next();
@@ -699,7 +705,7 @@ mod tests {
     #[test]
     fn parses_windows_cmd_cargo_vv_running_line() {
         let stderr = r#"   Compiling demo v0.1.0 (D:\a\demo)
-     Running `set CARGO=C:\Users\runner\.cargo\bin\cargo.exe&& set "CARGO_MANIFEST_DIR=D:\a\My Demo"&& set CARGO_PKG_NAME=demo&& C:\Users\runner\.rustup\bin\rustc.exe --crate-name t1 --edition=2024 tests\t1.rs --crate-type bin --test --print=crate-name --extern demo=D:\a\demo\target\debug\deps\libdemo.rlib`
+     Running `set CARGO=C:\Users\runner\.cargo\bin\cargo.exe&& set "CARGO_MANIFEST_DIR=D:\a\My Demo"&& set CARGO_PKG_NAME=demo&& C:\Users\runner\.rustup\bin\rustc.exe --crate-name t1 --edition=2024 tests\t1.rs --crate-type bin --test --print=crate-name --extern 'demo=D:\a\demo\target\debug\deps\libdemo.rlib'`
 "#;
         let cap = parse_cargo_vv_rustc_line(stderr, Path::new(r"D:\a\demo"))
             .expect("parsed windows cmd line");
@@ -713,6 +719,11 @@ mod tests {
             Some(r"D:\a\My Demo")
         );
         assert!(cap.args.iter().any(|a| a == r"tests\t1.rs"));
+        assert!(
+            cap.args
+                .iter()
+                .any(|a| a == r"demo=D:\a\demo\target\debug\deps\libdemo.rlib")
+        );
         assert!(!cap.args.iter().any(|a| a == PROBE_PRINT_ARG));
 
         let all = parse_all_cargo_vv_rustc_invocations(stderr, Path::new(r"D:\a\demo"));
