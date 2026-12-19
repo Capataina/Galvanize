@@ -11,7 +11,7 @@ Eliminates Rust's static-AOT edit/test tax on **100% stable Rust** with zero `Ca
 
 [![Crates.io](https://img.shields.io/crates/v/galv?style=flat-square&color=111111&labelColor=2b2b2b)](https://crates.io/crates/galv)
 [![Downloads](https://img.shields.io/crates/d/galv?style=flat-square&color=111111&labelColor=2b2b2b)](https://crates.io/crates/galv)
-[![CI](https://img.shields.io/github/actions/workflow/status/Capataina/Galvanize/ci.yml?branch=main&style=flat-square&label=CI%20%283%20OS%20%2B%2010%20OSS%20repos%29)](https://github.com/Capataina/Galvanize/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/Capataina/Galvanize/ci.yml?branch=main&style=flat-square&label=CI%20%283%20OS%20%2B%2012%20OSS%20repos%29)](https://github.com/Capataina/Galvanize/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-111111?style=flat-square&labelColor=2b2b2b)](LICENSE-MIT)
 [![MSRV](https://img.shields.io/badge/rust-1.85%2B-111111?style=flat-square&labelColor=2b2b2b)](Cargo.toml)
 
@@ -77,7 +77,7 @@ Stream     1.37s overlapped with build (9/12 bins) · first test @ 912ms
 
 ---
 
-## Verified 10-Repo Benchmark Scorecard
+## Verified 12-Repo Benchmark Scorecard
 
 Every repository below is pinned in [`bench/corpus.toml`](bench/corpus.toml), verified continuously on every PR in CI (`ubuntu-latest`), and checked for **100.00% exact 1-for-1 per-test identity parity** (`ok`/`FAILED`/`ignored`). Baseline and non-`--stream` runs execute test binaries serially like `cargo test`; `--stream` explicitly owns build/test overlap and bounded concurrency.
 
@@ -89,9 +89,11 @@ Every repository below is pinned in [`bench/corpus.toml`](bench/corpus.toml), ve
 | **rayon** | Integration | `115/115` | `31.3s → 11.1s` (**`2.82×`**) | `26.6s → 10.7s` (**`2.49×`**) | `--fuse-bins --zero-link --stream` | `3.8s` build/test overlap · first test @ `1.17s` |
 | **clap** | Full + doctests | `936/936` | `6.11s → 3.74s` (**`1.63×`**) | `5.65s → 3.55s` (**`1.59×`**) | `--zero-link --stream` | `9/9` bins overlapped · first test @ `212–334ms` |
 | **ripgrep** | Full + doctests | `228/228` | `2.44s → 1.57s` (**`1.56×`**) | `2.29s → 1.53s` (**`1.50×`**) | `--zero-link --stream` | Respects `+crt-static` fail-closed automatically |
+| **diesel** | 9 SQLite crates (integ) | `556/556` | `34.5s → 23.9s` (**`1.44×`**) | `32.9s → 24.5s` (**`1.34×`**) | `--fuse-bins --stream` | Full 8-crate + proc-macro + doc: `44.8s → 39.1s` (**`1.15×`**, `1,093/1,093`) |
 | **burn** | 6 crates (integ) | `2,721/2,721` | `36.0s → 25.9s` (**`1.39×`**) | `38.0s → 22.2s` (**`1.71×`**) | `--fuse-bins --zero-link` | Link `11.1s → 3.19s` (**`3.47×`**) · disk **`-46%`** |
 | **serde_json** | Full + doctests | `245/245` | `6.55s → 4.84s` (**`1.35×`**) | `6.13s → 4.88s` (**`1.26×`**) | `--stream` | Fast macro/serde suite, zero config |
 | **rusqlite** | Full + doctests | `220/220` | `7.83s → 6.52s` (**`1.20×`**) | `7.79s → 6.48s` (**`1.20×`**) | `--fuse-bins --zero-link --stream` | Bundled C FFI (`libsqlite3-sys`), `0` fallbacks |
+| **datafusion** | 6 core crates + doc | `7,606/7,606` | `88.1s → 75.1s` (**`1.17×`**) | — | `--stream` (`--compare`) | Run `37.0s → 22.3s` (**`1.66×`**) · `10/10` bins (`9.97s`) + doctests overlapped |
 | **hyper** | Full + doctests | `354/354` | `28.0s → 24.6s` (**`1.14×`**) | `26.9s → 24.1s` (**`1.12×`**) | `--zero-link --stream` | Disk `216 MB → 100 MB` (**`-54%`**) |
 | **axum** | Full + doctests | `589/589` | `13.9s → 13.2s` (`1.05×`) | `12.8s → 12.1s` (`1.06×`) | `--zero-link --stream` | 1-integration-bin negative control (zero regression) |
 
@@ -159,7 +161,7 @@ Rust's static ahead-of-time (AOT) compilation model produces ideal production bi
 | Platform | `--fuse-bins` | `--zero-link` | `--stream` | Prebuilt Binaries | CI Verified |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **macOS** (`aarch64`, `x86_64`) | Live | Live (Mach-O `.dylib`) | Live | `.tar.gz` + `binstall` | `macos-latest` |
-| **Linux** (`x86_64`, `aarch64`) | Live | Live (ELF `.so`) | Live | `.tar.gz` + `binstall` | `ubuntu-latest` + 10 OSS repos |
+| **Linux** (`x86_64`, `aarch64`) | Live | Live (ELF `.so`) | Live | `.tar.gz` + `binstall` | `ubuntu-latest` + 12 OSS repos |
 | **Windows MSVC** (`x86_64`) | Live | Pass-through (native static link) | Live | `.zip` + `binstall` | `windows-latest` |
 
 ---
@@ -176,7 +178,7 @@ Rust's static ahead-of-time (AOT) compilation model produces ideal production bi
 | 6 | `--hot-patch` | Planned ([`#7`](https://github.com/Capataina/Galvanize/issues/7)) | `run` | Live function machine-code swap for sub-second `cargo run` reloads |
 | 7 | `--warp-time` | Planned ([`#8`](https://github.com/Capataina/Galvanize/issues/8)) | `test` | Opt-in virtual-clock fast-forward when all threads are timer-quiescent |
 
-Orchestration & distribution milestones tracked in [`#10`](https://github.com/Capataina/Galvanize/issues/10) (`galv init`), [`#11`](https://github.com/Capataina/Galvanize/issues/11) (`galv optimize`), [`#14`](https://github.com/Capataina/Galvanize/issues/14) (Homebrew tap & GitHub Actions), and [`#15`](https://github.com/Capataina/Galvanize/issues/15) (ecosystem packaging).
+Orchestration & distribution milestones tracked in [`#10`](https://github.com/Capataina/Galvanize/issues/10) (`galv init`), [`#11`](https://github.com/Capataina/Galvanize/issues/11) (`galv optimise`), [`#14`](https://github.com/Capataina/Galvanize/issues/14) (Homebrew tap & GitHub Actions), and [`#15`](https://github.com/Capataina/Galvanize/issues/15) (ecosystem packaging).
 
 ---
 
@@ -191,14 +193,14 @@ crates/
 ├ galv-passes/  # PassRegistry + independent pass plugins (fuse_bins.rs + fuse_bins/, zero_link.rs, stream.rs)
 ├ galv-ui/      # Pure ANSI / NO_COLOR terminal views & live stderr progress region
 └ galv-cli/     # Thin `galv` binary (published as crate `galv`) + E2E integration suite
-xtask/          # Dev-only (`publish = false`) pinned 10-repo OSS corpus benchmark harness (`just bench`)
+xtask/          # Dev-only (`publish = false`) pinned 12-repo OSS corpus benchmark harness (`just bench`)
 ```
 
 ```sh
 just lint          # cargo fmt --check + cargo clippy --workspace --all-targets -- -D warnings
 just test          # cargo test --workspace (unit + synthetic E2E fixtures)
 just dogfood       # builds galv and runs `galv test --fuse-bins --compare` on Galvanize itself
-just bench         # runs the pinned 10-repo OSS corpus in bench/corpus.toml
+just bench         # runs the pinned 12-repo OSS corpus in bench/corpus.toml
 just bench-matrix  # runs full 2^3 combinatorial `galv matrix` across bench/corpus.toml
 ```
 

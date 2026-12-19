@@ -8,7 +8,7 @@ use std::process::{self, Command};
 use clap::{Args, Parser, Subcommand};
 
 use crate::bench_scorecard::{
-    BenchPassMode, BenchRunConfig, format_live_repo_summary, load_corpus,
+    BenchPassMode, BenchRunConfig, compare_failure_reason, format_live_repo_summary, load_corpus,
     render_scorecard_markdown, render_scorecard_terminal, repo_spec_from_ad_hoc,
     run_repo_benchmark, save_scorecard_json,
 };
@@ -209,7 +209,7 @@ fn run_bench(args: BenchArgs) -> i32 {
             return true;
         }
         if let Some(cmp) = &r.compare {
-            return cmp.parity.is_mismatch() || cmp.baseline.exit_code != cmp.accelerated.exit_code;
+            return compare_failure_reason(cmp, cmp.accelerated.exit_code, "").is_some();
         }
         if let Some(matrix) = &r.matrix {
             return matrix.cells.iter().any(|c| {

@@ -29,9 +29,11 @@ const MAX_HISTORY_ENTRIES: usize = 2048;
 /// - While Stage 2/2c compilation is active, caps test workers to `compile_workers` (`1..=2`)
 ///   so `rustc` and `ld64`/`lld` are never starved on 2–4 core CI runners.
 /// - Once compilation finishes, shifts up to `exec_workers` (`2..=6` unless user-capped or
-///   strictly serial under `--test-threads=1`) with bounded per-binary `--test-threads`.
+///   strictly serial under `--test-threads=1`) and dynamically widens `--test-threads` as the
+///   remaining concurrent binary count drops so a lone heavy tail binary uses all logical cores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreBudget {
+    pub cores: usize,
     pub compile_workers: usize,
     pub compile_test_threads: usize,
     pub exec_workers: usize,
@@ -48,6 +50,7 @@ impl CoreBudget {
 
         if strict_serial {
             return Self {
+                cores,
                 compile_workers: 1,
                 compile_test_threads: 1,
                 exec_workers: 1,
@@ -67,6 +70,7 @@ impl CoreBudget {
         let exec_test_threads = (cores / exec_workers).clamp(1, 4);
 
         Self {
+            cores,
             compile_workers,
             compile_test_threads,
             exec_workers,
@@ -77,15 +81,69 @@ impl CoreBudget {
     }
 
     pub fn harness_args_for_gear(&self, compile_active: bool) -> Vec<String> {
-        if self.user_pinned_threads {
-            return Vec::new();
-        }
-        let threads = if compile_active {
-            self.compile_test_threads
+        let pending = if compile_active {
+            self.compile_workers
         } else {
-            self.exec_test_threads
+            self.exec_workers
         };
-        vec![format!("--test-threads={threads}")]
+        self.allocate_threads(compile_active, 0, 0, pending)
+            .map(Self::harness_args_for_threads)
+            .unwrap_or_default()
+    }
+
+    /// Total logical-core test-thread ceiling for the active gear:
+    /// - Compile Gear (`compile_active == true`): half the host's cores (leaving half for `rustc`).
+    /// - Exec Gear (`compile_active == false`): all logical cores on the host.
+    pub fn thread_ceiling(&self, compile_active: bool) -> usize {
+        if compile_active {
+            (self.cores / 2).max(1)
+        } else {
+            self.cores.max(1)
+        }
+    }
+
+    /// Allocates `--test-threads=<N>` for one new binary dispatch given currently reserved
+    /// `active_threads` and `pending_bins` (including the binary being dispatched).
+    /// Returns `None` when the gear ceiling is already saturated by active worker(s) so the
+    /// caller waits until a reservation is released or Compile Gear transitions to Exec Gear.
+    pub fn allocate_threads(
+        &self,
+        compile_active: bool,
+        active_workers: usize,
+        active_threads: usize,
+        pending_bins: usize,
+    ) -> Option<usize> {
+        if self.user_pinned_threads {
+            return Some(0);
+        }
+        let ceiling = self.thread_ceiling(compile_active);
+        let remaining = ceiling.saturating_sub(active_threads);
+        if active_workers > 0 && remaining == 0 {
+            return None;
+        }
+        let allowed_workers = if compile_active {
+            self.compile_workers.max(1)
+        } else {
+            self.exec_workers.max(1)
+        };
+        let free_worker_slots = allowed_workers.saturating_sub(active_workers).max(1);
+        let slots = pending_bins.clamp(1, free_worker_slots);
+        let effective_budget = remaining.max(1);
+        let threads = if compile_active {
+            let cap = 6.min(ceiling);
+            (effective_budget / slots).clamp(1, cap)
+        } else {
+            (effective_budget / slots).clamp(1, self.cores.max(1))
+        };
+        Some(threads)
+    }
+
+    pub fn harness_args_for_threads(threads: usize) -> Vec<String> {
+        if threads == 0 {
+            Vec::new()
+        } else {
+            vec![format!("--test-threads={threads}")]
+        }
     }
 }
 
@@ -377,6 +435,7 @@ struct QueueState {
     closed: bool,
     cancelled: bool,
     active_workers: usize,
+    active_threads: usize,
     peak_workers: usize,
     arrival_seq: usize,
     total_pushed: usize,
@@ -441,6 +500,7 @@ impl StreamScheduler {
                 closed: false,
                 cancelled: false,
                 active_workers: 0,
+                active_threads: 0,
                 peak_workers: 0,
                 arrival_seq: 0,
                 total_pushed: 0,
@@ -660,7 +720,7 @@ impl StreamSubmitHandle {
 
 fn worker_loop(shared: Arc<SharedScheduler>) {
     loop {
-        let (bin, started_during_compile) = {
+        let (bin, reserved_threads) = {
             let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if guard.cancelled {
@@ -672,21 +732,28 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
                     shared.budget.exec_workers
                 };
                 if guard.active_workers < allowed_workers
+                    && !guard.heap.is_empty()
+                    && let Some(threads) = shared.budget.allocate_threads(
+                        guard.compile_active,
+                        guard.active_workers,
+                        guard.active_threads,
+                        guard.heap.len(),
+                    )
                     && let Some(item) = guard.heap.pop()
                 {
                     guard.active_workers += 1;
+                    guard.active_threads += threads;
                     if guard.active_workers > guard.peak_workers {
                         guard.peak_workers = guard.active_workers;
                     }
-                    let during_compile = guard.compile_active;
-                    if during_compile {
+                    if guard.compile_active {
                         guard.overlapped_binaries += 1;
                     }
                     let now_ms = shared.wall_start.elapsed().as_millis() as u64;
                     if guard.first_test_start_ms.is_none() {
                         guard.first_test_start_ms = Some(now_ms);
                     }
-                    break (item.bin, during_compile);
+                    break (item.bin, threads);
                 }
                 if guard.closed && guard.heap.is_empty() {
                     return;
@@ -696,7 +763,7 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
         };
 
         let start_ms = shared.wall_start.elapsed().as_millis() as u64;
-        let extra_harness_args = shared.budget.harness_args_for_gear(started_during_compile);
+        let extra_harness_args = CoreBudget::harness_args_for_threads(reserved_threads);
         let run_res = run_single_binary(
             &bin,
             &shared.test_args,
@@ -709,6 +776,7 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
 
         let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active_workers = guard.active_workers.saturating_sub(1);
+        guard.active_threads = guard.active_threads.saturating_sub(reserved_threads);
         guard.exec_intervals.push((start_ms, end_ms.max(start_ms)));
 
         match run_res {
@@ -831,6 +899,34 @@ mod tests {
         assert_eq!(m5.exec_workers, 5);
         assert_eq!(m5.harness_args_for_gear(true), vec!["--test-threads=2"]);
         assert_eq!(m5.harness_args_for_gear(false), vec!["--test-threads=2"]);
+        // Exec Gear tail expansion: lone straggler gets all logical cores instead of starving on 2.
+        assert_eq!(m5.allocate_threads(false, 0, 0, 1), Some(10));
+        assert_eq!(m5.allocate_threads(false, 0, 0, 2), Some(5));
+        assert_eq!(m5.allocate_threads(false, 0, 0, 3), Some(3));
+        assert_eq!(m5.allocate_threads(false, 0, 0, 8), Some(2));
+
+        // Compile Gear reserves half the machine and tracks active_threads so a lone binary
+        // gets 5 threads while a second arriving binary waits instead of oversubscribing to 7.
+        assert_eq!(m5.allocate_threads(true, 0, 0, 1), Some(5));
+        assert_eq!(m5.allocate_threads(true, 1, 5, 1), None);
+
+        // Two simultaneous Compile-Gear binaries split the 5-thread ceiling (2 + 3 = 5).
+        assert_eq!(m5.allocate_threads(true, 0, 0, 2), Some(2));
+        assert_eq!(m5.allocate_threads(true, 1, 2, 1), Some(3));
+
+        // Carrying a 5-thread Compile-Gear reservation across the Exec Gear transition keeps the
+        // host within 10 total threads (5 + 1 + 1 + 1 + 2 = 10, never oversubscribing to 13).
+        let mut active_threads = 5;
+        for (active_workers, pending) in (1..).zip((1..=4).rev()) {
+            let t = m5
+                .allocate_threads(false, active_workers, active_threads, pending)
+                .expect("remaining exec budget must admit waiting binary");
+            active_threads += t;
+        }
+        assert_eq!(active_threads, 10);
+
+        assert_eq!(ci4.allocate_threads(true, 0, 0, 1), Some(2));
+        assert_eq!(ci4.allocate_threads(false, 0, 0, 1), Some(4));
 
         let serial = CoreBudget::compute(16, Some(8), &["--test-threads=1".into()]);
         assert!(serial.strict_serial);

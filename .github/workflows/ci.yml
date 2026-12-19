@@ -42,7 +42,7 @@ jobs:
   corpus-parity:
     name: Corpus Parity (${{ matrix.repo }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -77,6 +77,12 @@ jobs:
           - repo: tokio
             extra_args: "--integration-only"
             free_disk: true
+          - repo: diesel
+            extra_args: ""
+            free_disk: true
+          - repo: datafusion
+            extra_args: ""
+            free_disk: true
     steps:
       - uses: actions/checkout@v4
       - name: Free runner disk space for large workspaces
@@ -110,4 +116,4 @@ jobs:
             echo "CI gate failed: core=${{ needs.core.result }}, corpus-parity=${{ needs.corpus-parity.result }}"
             exit 1
           fi
-          echo "All core cross-OS tests and 10/10 OSS corpus parity checks passed."
+          echo "All core cross-OS tests and 12/12 OSS corpus parity checks passed."

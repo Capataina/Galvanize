@@ -4,8 +4,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use galv_core::{
@@ -49,6 +49,18 @@ pub struct BinaryExecOutcome {
     pub identities: BTreeMap<String, TestOutcome>,
     pub exit_code: i32,
     pub failure_output: String,
+    /// Present when a binary exited non-zero without reporting any libtest test failure
+    /// (for example, dynamic-loader error, abort signal, or startup crash).
+    pub launch_crash: Option<String>,
+}
+
+pub const LAUNCH_CRASH_NOTE_PREFIX: &str = "binary launch/crash failure:";
+
+pub fn collect_launch_crashes(items: &[BinaryExecOutcome]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| item.launch_crash.clone())
+        .collect()
 }
 
 pub fn cargo_base_cmd(
@@ -445,6 +457,7 @@ pub fn run_single_binary(
     for (k, v) in &bin.extra_env {
         cmd.env(k, v);
     }
+    apply_dynamic_library_path_env(&mut cmd, bin);
     if bin.is_harness {
         cmd.args(extra_harness_args);
         cmd.args(test_args);
@@ -480,9 +493,18 @@ pub fn run_single_binary(
     let mut exit_code = 0i32;
     let mut failure_output = String::new();
     let mut failure_snippet = None;
+    let mut launch_crash = None;
 
     if !out.status.success() {
         exit_code = out.status.code().unwrap_or(101);
+        if out.status.code().is_none() || (bin.is_harness && counts.failed == 0) {
+            launch_crash = Some(format!(
+                "{LAUNCH_CRASH_NOTE_PREFIX} {}::{} exited {:?} with 0 failed tests",
+                bin.package_name,
+                bin.target_name,
+                out.status.code()
+            ));
+        }
         failure_output.push_str(&format!(
             "--- failed: {}::{} ---\n",
             bin.package_name, bin.target_name
@@ -519,6 +541,7 @@ pub fn run_single_binary(
             identities,
             exit_code,
             failure_output,
+            launch_crash,
         },
         elapsed_ms,
         failure_snippet,
@@ -765,4 +788,148 @@ pub fn test_args_specify_test_threads(test_args: &[String]) -> bool {
     test_args
         .iter()
         .any(|arg| arg == "--test-threads" || arg.starts_with("--test-threads="))
+}
+
+/// Platform dynamic-loader search path variable matching Cargo's own test-runner contract.
+/// Without `rustc`'s sysroot/target libdirs here, `proc-macro = true` crates with unit tests
+/// (which dynamically link `libstd-<hash>.dylib`/`.so`) fail to load at runtime.
+#[cfg(target_os = "macos")]
+const DYLIB_SEARCH_PATH_VAR: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+#[cfg(all(unix, not(target_os = "macos")))]
+const DYLIB_SEARCH_PATH_VAR: &str = "LD_LIBRARY_PATH";
+#[cfg(windows)]
+const DYLIB_SEARCH_PATH_VAR: &str = "PATH";
+
+fn rustc_sysroot_libdirs(cwd: &Path) -> Vec<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<PathBuf>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = cwd.to_path_buf();
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached.clone();
+    }
+
+    let rustc = env::var_os("CARGO_BUILD_RUSTC")
+        .or_else(|| env::var_os("RUSTC"))
+        .unwrap_or_else(|| "rustc".into());
+    let mut dirs = Vec::new();
+    if let Ok(out) = Command::new(&rustc)
+        .args(["--print", "target-libdir"])
+        .current_dir(cwd)
+        .output()
+        && out.status.success()
+    {
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Ok(out) = Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .current_dir(cwd)
+        .output()
+        && out.status.success()
+    {
+        let lib = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib");
+        if lib.is_dir() && !dirs.contains(&lib) {
+            dirs.push(lib);
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, dirs.clone());
+    }
+    dirs
+}
+
+fn build_dynamic_library_search_paths(
+    executable: &Path,
+    sysroot_dirs: &[PathBuf],
+    existing_raw: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+
+    if let Some(parent) = executable.parent() {
+        push_unique(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            let deps = grand.join("deps");
+            if deps.is_dir() {
+                push_unique(deps);
+            }
+        }
+    }
+    for dir in sysroot_dirs {
+        push_unique(dir.clone());
+    }
+    if let Some(raw) = existing_raw {
+        for p in env::split_paths(raw) {
+            push_unique(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Setting `DYLD_FALLBACK_LIBRARY_PATH` overrides dyld's implicit defaults; append
+        // Cargo's standard system fallback directories so native system dylibs still resolve.
+        if let Some(home) = env::var_os("HOME") {
+            let home_lib = PathBuf::from(home).join("lib");
+            if home_lib.is_dir() {
+                push_unique(home_lib);
+            }
+        }
+        for sys in ["/usr/local/lib", "/usr/lib"] {
+            push_unique(PathBuf::from(sys));
+        }
+    }
+    paths
+}
+
+fn apply_dynamic_library_path_env(cmd: &mut Command, bin: &CompiledBinary) {
+    let sysroot_dirs = rustc_sysroot_libdirs(&bin.manifest_dir);
+    let existing = bin
+        .extra_env
+        .get(DYLIB_SEARCH_PATH_VAR)
+        .map(std::ffi::OsString::from)
+        .or_else(|| env::var_os(DYLIB_SEARCH_PATH_VAR));
+    let paths =
+        build_dynamic_library_search_paths(&bin.executable, &sysroot_dirs, existing.as_deref());
+    if let Ok(joined) = env::join_paths(&paths) {
+        cmd.env(DYLIB_SEARCH_PATH_VAR, joined);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_library_paths_include_exe_parent_sysroot_and_preserve_existing_deduped() {
+        let exe = Path::new("/tmp/ws/target/debug/deps/my_proc_macro-abc123");
+        let sysroot = vec![
+            PathBuf::from("/opt/rust/lib/rustlib/host/lib"),
+            PathBuf::from("/opt/rust/lib"),
+        ];
+        let existing = env::join_paths([
+            PathBuf::from("/opt/rust/lib"),
+            PathBuf::from("/custom/native/lib"),
+        ])
+        .unwrap();
+
+        let paths = build_dynamic_library_search_paths(exe, &sysroot, Some(existing.as_os_str()));
+        assert_eq!(paths[0], PathBuf::from("/tmp/ws/target/debug/deps"));
+        assert_eq!(paths[1], PathBuf::from("/opt/rust/lib/rustlib/host/lib"));
+        assert_eq!(paths[2], PathBuf::from("/opt/rust/lib"));
+        assert_eq!(paths[3], PathBuf::from("/custom/native/lib"));
+        // Verify `/opt/rust/lib` is not duplicated even when present in both sysroot and existing.
+        let count = paths
+            .iter()
+            .filter(|p| *p == Path::new("/opt/rust/lib"))
+            .count();
+        assert_eq!(count, 1);
+    }
 }

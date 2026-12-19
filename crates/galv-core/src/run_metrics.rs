@@ -209,7 +209,12 @@ impl LinkerTimingRecord {
             return Vec::new();
         };
         raw.lines()
-            .filter_map(|line| serde_json::from_str::<Self>(line).ok())
+            .flat_map(|line| {
+                serde_json::Deserializer::from_str(line)
+                    .into_iter::<Self>()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
@@ -320,7 +325,12 @@ impl ZeroLinkEvent {
             return Vec::new();
         };
         raw.lines()
-            .filter_map(|line| serde_json::from_str::<Self>(line).ok())
+            .flat_map(|line| {
+                serde_json::Deserializer::from_str(line)
+                    .into_iter::<Self>()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 }

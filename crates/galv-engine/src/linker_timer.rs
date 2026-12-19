@@ -42,6 +42,19 @@ pub fn supports_linker_shim(host_triple: &str) -> bool {
         .is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Appends one serialized JSONL record in a single `write_all` call (`"{line}\n"`).
+/// Using `writeln!(file, "{line}")` issues two separate `write()` syscalls (payload + `\n`),
+/// which interleave under `O_APPEND` across concurrent `rustc` linker subprocesses and glue
+/// two JSON objects onto the same line.
+pub fn append_jsonl_line(path: &Path, line: &str) {
+    let mut buf = String::with_capacity(line.len() + 1);
+    buf.push_str(line);
+    buf.push('\n');
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(buf.as_bytes());
+    }
+}
+
 /// Appends one synthetic [`LinkerTimingRecord`] directly (used on hosts where the linker shim
 /// is bypassed, such as Windows MSVC, so `binaries_linked` and `bytes_written` remain honest).
 pub fn append_linker_timing_record(log_path: &Path, duration_ms: u64, output_path: &Path) {
@@ -53,10 +66,8 @@ pub fn append_linker_timing_record(log_path: &Path, duration_ms: u64, output_pat
         output_path: Some(output_path.to_path_buf()),
         output_bytes,
     };
-    if let Ok(line) = serde_json::to_string(&record)
-        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path)
-    {
-        let _ = writeln!(file, "{line}");
+    if let Ok(line) = serde_json::to_string(&record) {
+        append_jsonl_line(log_path, &line);
     }
 }
 
@@ -142,10 +153,8 @@ fn handle_linker_wrapper() -> i32 {
             output_path,
             output_bytes,
         };
-        if let Ok(line) = serde_json::to_string(&record)
-            && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path)
-        {
-            let _ = writeln!(file, "{line}");
+        if let Ok(line) = serde_json::to_string(&record) {
+            append_jsonl_line(Path::new(&log_path), &line);
         }
     }
 
@@ -765,5 +774,37 @@ mod tests {
         assert!(supports_linker_shim("aarch64-apple-darwin"));
         assert!(supports_linker_shim("x86_64-unknown-linux-gnu"));
         assert!(!supports_linker_shim("x86_64-pc-windows-msvc"));
+    }
+
+    #[test]
+    fn append_jsonl_line_preserves_every_record_under_concurrent_writers() {
+        let dir =
+            std::env::temp_dir().join(format!("galv-jsonl-concurrent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("events.jsonl");
+
+        std::thread::scope(|scope| {
+            for worker in 0..16u64 {
+                let path_ref = &log_path;
+                scope.spawn(move || {
+                    for idx in 0..50u64 {
+                        let rec = LinkerTimingRecord {
+                            start_ms: worker * 100 + idx,
+                            end_ms: worker * 100 + idx + 1,
+                            duration_ms: 1,
+                            output_path: Some(PathBuf::from(format!("/tmp/bin_{worker}_{idx}"))),
+                            output_bytes: 1234,
+                        };
+                        let line = serde_json::to_string(&rec).unwrap();
+                        append_jsonl_line(path_ref, &line);
+                    }
+                });
+            }
+        });
+
+        let parsed = LinkerTimingRecord::read_jsonl(&log_path);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(parsed.len(), 16 * 50);
     }
 }
