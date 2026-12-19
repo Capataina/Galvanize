@@ -40,8 +40,9 @@ const GLOBAL_COLLISION_ATTRS: &[&str] = &[
 ];
 
 /// Function names whose invocation mutates or depends on process-wide state (`env`, `cwd`,
-/// `current_exe` child self-spawning, panic hooks, global loggers/subscribers), which is
-/// unsafe to share inside a single fused binary alongside sibling test files.
+/// `current_exe` child self-spawning, panic hooks, global loggers/subscribers, signals,
+/// process-global `SIGCHLD` reapers, or raw OS process/fd controls), which is unsafe to share
+/// inside a single fused binary alongside sibling test files.
 const PROCESS_GLOBAL_MUTATORS: &[&str] = &[
     "set_var",
     "remove_var",
@@ -56,6 +57,19 @@ const PROCESS_GLOBAL_MUTATORS: &[&str] = &[
     "sigaction",
     "ctrl_c",
     "signal",
+];
+
+/// Raw C/OS syscall names that mutate process-wide signal masks, spawn/signal processes, or
+/// alter process-wide limits/descriptors; matched only when scoped to OS/signal crates so
+/// unrelated Rust method/fn names (like `Child::kill`) never false-positive.
+const OS_GLOBAL_SYSCALLS: &[&str] = &[
+    "kill",
+    "raise",
+    "fork",
+    "sigprocmask",
+    "pthread_sigmask",
+    "setrlimit",
+    "dup2",
 ];
 
 #[derive(Debug, Clone)]
@@ -213,17 +227,30 @@ fn audit_source_file(
         return Err(reason);
     }
 
-    // Recursively inspect sibling helper modules (both `mod common;` and `#[path = "..."] mod x;`)
-    // so a `crate::` path or process-global mutation hidden inside a helper never breaks fusion.
+    // Recursively inspect sibling helper modules (including inline `mod support { pub mod panic; }`
+    // and `#[path = "..."] mod x;`) so a `crate::` path or process-global mutation hidden inside
+    // a nested helper never breaks fusion.
     if let Some(parent_dir) = path.parent() {
-        for submod_name in visitor.external_mods {
-            if let Some(submod_path) = resolve_external_mod(parent_dir, &submod_name) {
+        let stem_dir = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|&stem| stem != "mod" && !is_root_file)
+            .map(|stem| parent_dir.join(stem));
+
+        for (mod_stack, submod_name) in visitor.external_mods {
+            if let Some(submod_path) = resolve_external_mod_with_stack(
+                parent_dir,
+                stem_dir.as_deref(),
+                &mod_stack,
+                &submod_name,
+            ) {
                 audit_source_file(&submod_path, false, visited)?;
             }
         }
-        for rel_path in visitor.external_path_mods {
-            let candidate = parent_dir.join(&rel_path);
-            if candidate.is_file() {
+        for (mod_stack, rel_path) in visitor.external_path_mods {
+            if let Some(candidate) =
+                resolve_path_mod_with_stack(parent_dir, stem_dir.as_deref(), &mod_stack, &rel_path)
+            {
                 audit_source_file(&candidate, false, visited)?;
             }
         }
@@ -244,6 +271,61 @@ fn resolve_external_mod(base_dir: &Path, mod_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn resolve_external_mod_with_stack(
+    parent_dir: &Path,
+    stem_dir: Option<&Path>,
+    mod_stack: &[String],
+    mod_name: &str,
+) -> Option<PathBuf> {
+    let mut bases = Vec::with_capacity(2);
+    if let Some(sd) = stem_dir {
+        bases.push(sd.to_path_buf());
+    }
+    bases.push(parent_dir.to_path_buf());
+
+    for mut base in bases {
+        for seg in mod_stack {
+            base.push(seg);
+        }
+        if let Some(found) = resolve_external_mod(&base, mod_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_path_mod_with_stack(
+    parent_dir: &Path,
+    stem_dir: Option<&Path>,
+    mod_stack: &[String],
+    rel_path: &str,
+) -> Option<PathBuf> {
+    let mut bases = Vec::with_capacity(3);
+    if let Some(sd) = stem_dir {
+        let mut b = sd.to_path_buf();
+        for seg in mod_stack {
+            b.push(seg);
+        }
+        bases.push(b);
+    }
+    let mut stacked_parent = parent_dir.to_path_buf();
+    for seg in mod_stack {
+        stacked_parent.push(seg);
+    }
+    bases.push(stacked_parent);
+    if !mod_stack.is_empty() {
+        bases.push(parent_dir.to_path_buf());
+    }
+
+    for base in bases {
+        let candidate = base.join(rel_path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn attr_root_ident(attr: &Attribute) -> Option<String> {
     attr.path()
         .segments
@@ -254,8 +336,64 @@ fn attr_root_ident(attr: &Attribute) -> Option<String> {
 #[derive(Default)]
 struct CompatibilityVisitor {
     incompatibility: Option<String>,
-    external_mods: Vec<String>,
-    external_path_mods: Vec<String>,
+    mod_stack: Vec<String>,
+    use_prefix: Vec<String>,
+    external_mods: Vec<(Vec<String>, String)>,
+    external_path_mods: Vec<(Vec<String>, String)>,
+}
+
+/// Checks whether a qualified path or `use` import chain references a process-global API
+/// (signals, `tokio::process` global `SIGCHLD` reaper, `env`/`panic` mutators, OS syscalls).
+fn check_global_api_segments(segments: &[String]) -> Option<String> {
+    let last = segments.last()?.as_str();
+
+    // Whole-module process-global subsystems: `tokio::signal::*`, `tokio::process::*`
+    // (registers a process-global SIGCHLD handler and orphan reaper), `signal_hook::*`,
+    // and `nix::sys::signal::*`.
+    if segments.iter().any(|s| s == "signal_hook") {
+        return Some("uses process-global API (signal_hook)".to_string());
+    }
+    if segments.windows(2).any(|w| {
+        (w[0] == "tokio" && (w[1] == "signal" || w[1] == "process"))
+            || (w[0] == "sys" && w[1] == "signal")
+    }) {
+        return Some(format!("uses process-global API ({})", segments.join("::")));
+    }
+
+    let has_os_or_signal_ns = segments.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "libc" | "nix" | "signal" | "signal_hook" | "tokio"
+        )
+    });
+    if OS_GLOBAL_SYSCALLS.contains(&last) && has_os_or_signal_ns {
+        return Some(format!("uses process-global API ({last})"));
+    }
+
+    if PROCESS_GLOBAL_MUTATORS.contains(&last) {
+        let is_global_api = segments.len() == 1
+            || segments.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "env"
+                        | "std"
+                        | "panic"
+                        | "log"
+                        | "tracing"
+                        | "subscriber"
+                        | "libc"
+                        | "nix"
+                        | "signal"
+                        | "signal_hook"
+                        | "tokio"
+                )
+            });
+        if is_global_api {
+            return Some(format!("uses process-global API ({last})"));
+        }
+    }
+
+    None
 }
 
 impl CompatibilityVisitor {
@@ -335,25 +473,69 @@ impl<'ast> Visit<'ast> for CompatibilityVisitor {
         self.check_attrs(&item_mod.attrs);
         if item_mod.content.is_none() {
             if let Some(rel_path) = extract_path_attr(&item_mod.attrs) {
-                self.external_path_mods.push(rel_path);
+                self.external_path_mods
+                    .push((self.mod_stack.clone(), rel_path));
             } else {
-                self.external_mods.push(item_mod.ident.to_string());
+                self.external_mods
+                    .push((self.mod_stack.clone(), item_mod.ident.to_string()));
             }
+            visit::visit_item_mod(self, item_mod);
+        } else {
+            let dir_name =
+                extract_path_attr(&item_mod.attrs).unwrap_or_else(|| item_mod.ident.to_string());
+            self.mod_stack.push(dir_name);
+            visit::visit_item_mod(self, item_mod);
+            self.mod_stack.pop();
         }
-        visit::visit_item_mod(self, item_mod);
     }
 
     fn visit_use_tree(&mut self, tree: &'ast UseTree) {
         if self.incompatibility.is_some() {
             return;
         }
-        if let UseTree::Path(use_path) = tree
-            && use_path.ident == "crate"
-        {
-            self.reject("uses crate:: imports");
-            return;
+        match tree {
+            UseTree::Path(use_path) => {
+                if self.use_prefix.is_empty() && use_path.ident == "crate" {
+                    self.reject("uses crate:: imports");
+                    return;
+                }
+                self.use_prefix.push(use_path.ident.to_string());
+                if let Some(reason) = check_global_api_segments(&self.use_prefix) {
+                    self.reject(reason);
+                    self.use_prefix.pop();
+                    return;
+                }
+                self.visit_use_tree(&use_path.tree);
+                self.use_prefix.pop();
+            }
+            UseTree::Name(name) => {
+                self.use_prefix.push(name.ident.to_string());
+                if let Some(reason) = check_global_api_segments(&self.use_prefix) {
+                    self.reject(reason);
+                }
+                self.use_prefix.pop();
+            }
+            UseTree::Rename(rename) => {
+                self.use_prefix.push(rename.ident.to_string());
+                if let Some(reason) = check_global_api_segments(&self.use_prefix) {
+                    self.reject(reason);
+                }
+                self.use_prefix.pop();
+            }
+            UseTree::Glob(_) => {
+                if let Some(reason) = check_global_api_segments(&self.use_prefix) {
+                    self.reject(reason);
+                }
+            }
+            UseTree::Group(group) => {
+                for item in &group.items {
+                    self.visit_use_tree(item);
+                    if self.incompatibility.is_some() {
+                        return;
+                    }
+                }
+            }
         }
-        visit::visit_use_tree(self, tree);
     }
 
     fn visit_path(&mut self, path: &'ast SynPath) {
@@ -366,21 +548,10 @@ impl<'ast> Visit<'ast> for CompatibilityVisitor {
             self.reject("uses crate:: imports");
             return;
         }
-        if let Some(last) = path.segments.last() {
-            let name = last.ident.to_string();
-            if PROCESS_GLOBAL_MUTATORS.contains(&name.as_str()) {
-                let is_global_api = path.segments.len() == 1
-                    || path.segments.iter().any(|s| {
-                        matches!(
-                            s.ident.to_string().as_str(),
-                            "env" | "std" | "panic" | "log" | "tracing" | "subscriber"
-                        )
-                    });
-                if is_global_api {
-                    self.reject(format!("uses process-global API ({name})"));
-                    return;
-                }
-            }
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if let Some(reason) = check_global_api_segments(&segs) {
+            self.reject(reason);
+            return;
         }
         visit::visit_path(self, path);
     }
@@ -603,5 +774,65 @@ mod tests {
         let plan = audit_package_tests(&pkg, &[]);
         assert!(plan.fusable.is_empty());
         assert_eq!(plan.isolated.len(), 4);
+    }
+
+    #[test]
+    fn follows_inline_nested_helper_modules_and_isolates_signals_and_tokio_process() {
+        let tmp = TempDir::new().unwrap();
+        let tests_dir = tmp.path().join("tests");
+        fs::create_dir_all(tests_dir.join("support")).unwrap();
+        fs::write(
+            tests_dir.join("support/panic.rs"),
+            "pub fn capture() { let _ = std::panic::take_hook(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tests_dir.join("support/signal.rs"),
+            "pub fn fire() { use libc::kill; let _ = kill; }\n",
+        )
+        .unwrap();
+
+        let inline_panic = tests_dir.join("inline_panic.rs");
+        fs::write(
+            &inline_panic,
+            "mod support { pub mod panic; }\n#[test] fn t() { support::panic::capture(); }\n",
+        )
+        .unwrap();
+
+        let inline_sig = tests_dir.join("inline_sig.rs");
+        fs::write(
+            &inline_sig,
+            "mod support { pub mod signal; }\n#[test] fn t() { support::signal::fire(); }\n",
+        )
+        .unwrap();
+
+        let tokio_proc = tests_dir.join("tokio_proc.rs");
+        fs::write(
+            &tokio_proc,
+            "use tokio::process::Command;\n#[test] fn t() { let _ = Command::new(\"true\"); }\n",
+        )
+        .unwrap();
+
+        let std_proc_ok = tests_dir.join("std_proc_ok.rs");
+        fs::write(
+            &std_proc_ok,
+            "use std::process::Command;\n#[test] fn t() { let _ = Command::new(\"true\"); }\n",
+        )
+        .unwrap();
+
+        let pkg = make_pkg(
+            tmp.path(),
+            vec![
+                test_target("inline_panic", inline_panic, true),
+                test_target("inline_sig", inline_sig, true),
+                test_target("tokio_proc", tokio_proc, true),
+                test_target("std_proc_ok", std_proc_ok, true),
+            ],
+        );
+
+        let plan = audit_package_tests(&pkg, &[]);
+        let fusable_names: Vec<_> = plan.fusable.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(fusable_names, vec!["std_proc_ok"]);
+        assert_eq!(plan.isolated.len(), 3);
     }
 }

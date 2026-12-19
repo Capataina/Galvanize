@@ -22,7 +22,43 @@ pub const ENV_WRAPPER_MODE: &str = "GALV_WRAPPER_MODE";
 pub const ENV_LINKER_LOG: &str = "GALV_LINKER_LOG";
 pub const ENV_REAL_LINKER: &str = "GALV_REAL_LINKER";
 
+#[cfg(windows)]
+const LINKER_SHIM_NAME: &str = "galv-link-shim.exe";
+#[cfg(not(windows))]
 const LINKER_SHIM_NAME: &str = "galv-link-shim";
+
+/// Returns whether Galvanize should interpose `galv-link-shim` as the target linker.
+///
+/// On Windows MSVC, `rustc` locates `link.exe` via Visual Studio registry probing rather than
+/// `PATH`; overriding `CARGO_TARGET_<TRIPLE>_LINKER` without an explicit user-configured linker
+/// breaks native MSVC discovery (and `--zero-link` is Mach-O/ELF only). When a Windows user
+/// explicitly sets `CARGO_TARGET_<TRIPLE>_LINKER`, interposition remains enabled.
+pub fn supports_linker_shim(host_triple: &str) -> bool {
+    if !host_triple.contains("windows") {
+        return true;
+    }
+    env::var(linker_env_var_name(host_triple))
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Appends one synthetic [`LinkerTimingRecord`] directly (used on hosts where the linker shim
+/// is bypassed, such as Windows MSVC, so `binaries_linked` and `bytes_written` remain honest).
+pub fn append_linker_timing_record(log_path: &Path, duration_ms: u64, output_path: &Path) {
+    let output_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let record = LinkerTimingRecord {
+        start_ms: unix_epoch_ms(),
+        end_ms: unix_epoch_ms().saturating_add(duration_ms),
+        duration_ms,
+        output_path: Some(output_path.to_path_buf()),
+        output_bytes,
+    };
+    if let Ok(line) = serde_json::to_string(&record)
+        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
 
 /// Stable multi-call shim symlink under `target/galv/bin/`.
 #[derive(Debug, Clone)]
@@ -134,7 +170,8 @@ pub fn prepare_wrapper_shims(
     fs::create_dir_all(&bin_dir)?;
 
     let backing_exe = if exe_canon.starts_with(&target_canon) {
-        let staged = bin_dir.join("galv-self");
+        let self_name = format!("galv-self{}", env::consts::EXE_SUFFIX);
+        let staged = bin_dir.join(self_name);
         let tmp = bin_dir.join(format!(".galv-self-{}.tmp", std::process::id()));
         fs::copy(&exe_canon, &tmp)?;
         fs::rename(&tmp, &staged)?;
@@ -173,6 +210,11 @@ pub fn apply_linker_shim_env(
     host_triple: &str,
     linker_log: Option<&Path>,
 ) {
+    if !supports_linker_shim(host_triple) {
+        cmd.env_remove(ENV_LINKER_LOG).env_remove(ENV_REAL_LINKER);
+        clear_zero_link_env(cmd);
+        return;
+    }
     let var_name = linker_env_var_name(host_triple);
     let real_linker = env::var(&var_name).unwrap_or_else(|_| "cc".to_string());
     cmd.env(var_name, &shims.linker_shim)
@@ -235,6 +277,8 @@ pub fn extract_linker_output_path(args: &[String]) -> Option<PathBuf> {
             && !rest.is_empty()
         {
             return Some(PathBuf::from(rest));
+        } else if args[i].len() > 5 && args[i][..5].eq_ignore_ascii_case("/out:") {
+            return Some(PathBuf::from(&args[i][5..]));
         }
         i += 1;
     }
@@ -258,6 +302,7 @@ pub fn extract_running_blocks(stderr: &str) -> Vec<&str> {
         let at_line_boundary = i == 0 || bytes[i - 1] == b'\n' || bytes[i - 1] == b' ';
         if at_line_boundary && &bytes[i..i + needle.len()] == needle {
             let start = i + needle.len();
+            let is_windows_cmd = stderr[start..].starts_with("set ");
             let mut j = start;
             let mut in_single = false;
             let mut in_double = false;
@@ -271,7 +316,10 @@ pub fn extract_running_blocks(stderr: &str) -> Vec<&str> {
                     }
                     j += 1;
                 } else if in_double {
-                    if b == b'\\' && j + 1 < bytes.len() {
+                    if b == b'\\'
+                        && j + 1 < bytes.len()
+                        && (!is_windows_cmd || bytes[j + 1] == b'"')
+                    {
                         j += 2;
                         continue;
                     }
@@ -289,7 +337,7 @@ pub fn extract_running_blocks(stderr: &str) -> Vec<&str> {
                             in_double = true;
                             j += 1;
                         }
-                        b'\\' if j + 1 < bytes.len() => {
+                        b'\\' if !is_windows_cmd && j + 1 < bytes.len() => {
                             j += 2;
                         }
                         b'`' => {
@@ -314,9 +362,44 @@ pub fn extract_running_blocks(stderr: &str) -> Vec<&str> {
 }
 
 /// Parses one raw `Running \`...\`` payload into a [`CapturedRustcInvocation`].
+///
+/// Supports both POSIX (`KEY=VAL rustc ...`) and Windows `cmd.exe` (`set KEY=VAL&& rustc.exe ...`)
+/// formatting emitted by `cargo -vv`.
 fn parse_running_block(inner: &str, cwd: &Path) -> Option<CapturedRustcInvocation> {
-    let tokens = shell_split(inner)?;
     let mut env_map = BTreeMap::new();
+
+    if inner.starts_with("set ") {
+        let mut rest = inner;
+        while let Some(after_set) = rest.strip_prefix("set ") {
+            let end_idx = find_cmd_env_separator(after_set)?;
+            let assignment = after_set[..end_idx].trim();
+            let assignment = assignment
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(assignment);
+            if let Some((k, v)) = assignment.split_once('=')
+                && !k.is_empty()
+            {
+                env_map.insert(k.to_string(), v.to_string());
+            }
+            rest = after_set[end_idx + 2..].trim_start();
+        }
+        let tokens = windows_cmd_split(rest)?;
+        let rustc = PathBuf::from(tokens.first()?);
+        let args: Vec<String> = tokens[1..]
+            .iter()
+            .filter(|arg| arg.as_str() != PROBE_PRINT_ARG)
+            .cloned()
+            .collect();
+        return Some(CapturedRustcInvocation {
+            rustc,
+            args,
+            env: env_map,
+            cwd: cwd.to_path_buf(),
+        });
+    }
+
+    let tokens = shell_split(inner)?;
     let mut idx = 0;
 
     // Leading `KEY=VALUE` assignments emitted by `cargo -vv`.
@@ -351,6 +434,73 @@ fn parse_running_block(inner: &str, cwd: &Path) -> Option<CapturedRustcInvocatio
         env: env_map,
         cwd: cwd.to_path_buf(),
     })
+}
+
+/// Finds the unquoted `&&` terminator ending one Windows `set KEY=VALUE&& ` segment.
+fn find_cmd_env_separator(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                in_double = !in_double;
+                i += 1;
+            }
+            b'&' if !in_double && bytes[i + 1] == b'&' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Windows command-line tokenizer preserving literal backslashes in paths while handling
+/// both single-quoted (`'clap=D:\...\libclap.rlib'` emitted by Cargo's `shell_escape`)
+/// and double-quoted arguments with `\"` escapes.
+fn windows_cmd_split(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' if !in_single && !in_double => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            '\'' if !in_double => {
+                in_token = true;
+                in_single = !in_single;
+            }
+            '"' if !in_single => {
+                in_token = true;
+                in_double = !in_double;
+            }
+            '\\' if !in_single => {
+                in_token = true;
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    current.push('\\');
+                }
+            }
+            other => {
+                in_token = true;
+                current.push(other);
+            }
+        }
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+    (!tokens.is_empty()).then_some(tokens)
 }
 
 /// Strips ANSI CSI escape sequences (e.g. `\x1b[1m\x1b[92mRunning\x1b[0m` emitted when
@@ -403,8 +553,8 @@ pub fn parse_all_cargo_vv_rustc_invocations(
         .filter_map(|inner| parse_running_block(inner, cwd))
         .filter(|cap| {
             cap.rustc
-                .file_name()
-                .and_then(|n| n.to_str())
+                .to_str()
+                .and_then(|s| s.rsplit(['/', '\\']).next())
                 .is_some_and(|name| name == "rustc" || name == "rustc.exe")
         })
         .collect()
@@ -553,6 +703,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_windows_cmd_cargo_vv_running_line() {
+        let stderr = r#"   Compiling demo v0.1.0 (D:\a\demo)
+     Running `set CARGO=C:\Users\runner\.cargo\bin\cargo.exe&& set "CARGO_MANIFEST_DIR=D:\a\My Demo"&& set CARGO_PKG_NAME=demo&& C:\Users\runner\.rustup\bin\rustc.exe --crate-name t1 --edition=2024 tests\t1.rs --crate-type bin --test --print=crate-name --extern 'demo=D:\a\demo\target\debug\deps\libdemo.rlib'`
+"#;
+        let cap = parse_cargo_vv_rustc_line(stderr, Path::new(r"D:\a\demo"))
+            .expect("parsed windows cmd line");
+        assert_eq!(
+            cap.rustc,
+            PathBuf::from(r"C:\Users\runner\.rustup\bin\rustc.exe")
+        );
+        assert_eq!(captured_crate_name(&cap), Some("t1"));
+        assert_eq!(
+            cap.env.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some(r"D:\a\My Demo")
+        );
+        assert!(cap.args.iter().any(|a| a == r"tests\t1.rs"));
+        assert!(
+            cap.args
+                .iter()
+                .any(|a| a == r"demo=D:\a\demo\target\debug\deps\libdemo.rlib")
+        );
+        assert!(!cap.args.iter().any(|a| a == PROBE_PRINT_ARG));
+
+        let all = parse_all_cargo_vv_rustc_invocations(stderr, Path::new(r"D:\a\demo"));
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
     fn extracts_linker_output_path() {
         let args = vec![
             "-arch".into(),
@@ -570,6 +748,12 @@ mod tests {
             extract_linker_output_path(&compact),
             Some(PathBuf::from("/tmp/bin2"))
         );
+
+        let msvc = vec!["/NOLOGO".into(), "/OUT:C:\\target\\demo.exe".into()];
+        assert_eq!(
+            extract_linker_output_path(&msvc),
+            Some(PathBuf::from("C:\\target\\demo.exe"))
+        );
     }
 
     #[test]
@@ -578,5 +762,8 @@ mod tests {
             linker_env_var_name("aarch64-apple-darwin"),
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER"
         );
+        assert!(supports_linker_shim("aarch64-apple-darwin"));
+        assert!(supports_linker_shim("x86_64-unknown-linux-gnu"));
+        assert!(!supports_linker_shim("x86_64-pc-windows-msvc"));
     }
 }

@@ -38,6 +38,7 @@ pub enum BenchPassMode {
     FuseBins,
     ZeroLink,
     Both,
+    All,
     MatrixCold,
     MatrixBoth,
 }
@@ -196,6 +197,7 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         BenchPassMode::FuseBins => "galv --fuse-bins --compare",
         BenchPassMode::ZeroLink => "galv --zero-link --compare",
         BenchPassMode::Both => "galv --fuse-bins --zero-link --compare",
+        BenchPassMode::All => "galv --fuse-bins --zero-link --stream --compare",
         BenchPassMode::MatrixCold => "galv matrix --mode cold",
         BenchPassMode::MatrixBoth => "galv matrix --mode both",
     };
@@ -229,6 +231,16 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         }
         BenchPassMode::Both => {
             cmd.args(["test", "--fuse-bins", "--zero-link", "--compare", "--json"]);
+        }
+        BenchPassMode::All => {
+            cmd.args([
+                "test",
+                "--fuse-bins",
+                "--zero-link",
+                "--stream",
+                "--compare",
+                "--json",
+            ]);
         }
         BenchPassMode::MatrixCold => {
             cmd.args(["matrix", "--mode", "cold", "--json"]);
@@ -310,6 +322,10 @@ pub fn run_repo_benchmark(spec: &RepoSpec, cfg: &BenchRunConfig) -> RepoBenchRes
         Ok((exit_code, stdout, stderr)) => match serde_json::from_str::<CompareReport>(&stdout) {
             Ok(report) => {
                 let error = if report.parity.is_mismatch() {
+                    let tail = stderr_tail(&stderr, 20);
+                    if !tail.is_empty() {
+                        eprintln!("[bench] {} mismatch stderr:\n{tail}", spec.name);
+                    }
                     Some(format!(
                         "parity mismatch (exit {exit_code}): {}",
                         report
@@ -552,6 +568,7 @@ fn run_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn galv: {e}"))?;
+    #[cfg(unix)]
     let child_pid = child.id();
 
     let mut stdout_pipe = child

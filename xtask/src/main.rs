@@ -71,7 +71,7 @@ struct BenchArgs {
     #[arg(long)]
     markdown: bool,
 
-    /// Pass mode to benchmark: `fuse-bins` (default), `zero-link`, `both`, `matrix`, or `matrix-cold`.
+    /// Pass mode to benchmark: `fuse-bins` (default), `zero-link`, `both`, `all`, `matrix`, or `matrix-cold`.
     #[arg(long, default_value = "fuse-bins")]
     pass: String,
 
@@ -108,7 +108,10 @@ fn run_bench(args: BenchArgs) -> i32 {
         }
     }
 
-    let galv_exe = workspace_root.join("target").join("debug").join("galv");
+    let galv_exe = workspace_root
+        .join("target")
+        .join("debug")
+        .join(format!("galv{}", env::consts::EXE_SUFFIX));
     if !galv_exe.is_file() {
         eprintln!(
             "xtask bench: expected galv binary at {}",
@@ -159,11 +162,12 @@ fn run_bench(args: BenchArgs) -> i32 {
         "fuse-bins" | "fuse" => BenchPassMode::FuseBins,
         "zero-link" | "zl" => BenchPassMode::ZeroLink,
         "both" => BenchPassMode::Both,
+        "all" | "triple" => BenchPassMode::All,
         "matrix" | "matrix-both" => BenchPassMode::MatrixBoth,
         "matrix-cold" => BenchPassMode::MatrixCold,
         other => {
             eprintln!(
-                "xtask bench: invalid --pass `{other}` (expected fuse-bins|zero-link|both|matrix|matrix-cold)"
+                "xtask bench: invalid --pass `{other}` (expected fuse-bins|zero-link|both|all|matrix|matrix-cold)"
             );
             return 2;
         }
@@ -205,9 +209,18 @@ fn run_bench(args: BenchArgs) -> i32 {
             return true;
         }
         if let Some(cmp) = &r.compare {
-            return cmp.parity.is_mismatch();
+            return cmp.parity.is_mismatch() || cmp.baseline.exit_code != cmp.accelerated.exit_code;
         }
-        r.matrix.is_none()
+        if let Some(matrix) = &r.matrix {
+            return matrix.cells.iter().any(|c| {
+                matches!(
+                    c.status,
+                    galv_core::run_metrics::MatrixCellStatus::ParityMismatch
+                        | galv_core::run_metrics::MatrixCellStatus::Error
+                )
+            });
+        }
+        true
     });
     if any_failed { 1 } else { 0 }
 }

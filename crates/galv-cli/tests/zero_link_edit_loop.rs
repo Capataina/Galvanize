@@ -37,13 +37,24 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
     );
     let cold_report: RunReport = serde_json::from_slice(&cold.stdout).expect("valid cold JSON");
     assert_eq!(cold_report.counts.passed, 2);
-    let cold_zl = cold_report.zero_link.expect("cold zero_link summary");
-    assert!(
-        (1..=2).contains(&cold_zl.sysroot_bundles_built),
-        "expected 1-2 shared sysroot bundles (test + optional bin), got: {cold_zl:?}"
-    );
-    assert!(cold_zl.sysroot_cache_hits >= 1);
-    assert_eq!(cold_zl.fallbacks, 0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let cold_zl = cold_report.zero_link.expect("cold zero_link summary");
+        assert!(
+            (1..=2).contains(&cold_zl.sysroot_bundles_built),
+            "expected 1-2 shared sysroot bundles (test + optional bin), got: {cold_zl:?}"
+        );
+        assert_eq!(
+            cold_zl.fallbacks, 0,
+            "unexpected static fallback on cold run: {cold_zl:?}"
+        );
+        assert!(
+            cold_zl.sysroot_cache_hits >= 1,
+            "expected >= 1 sysroot cache hit, got: {cold_zl:?}"
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(cold_report.zero_link.is_none());
 
     // 2. Edit integration test ONLY -> 0 bundles rebuilt (100% cache hit!).
     fs::write(
@@ -63,19 +74,24 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
     let test_edit_report: RunReport =
         serde_json::from_slice(&test_edit.stdout).expect("valid test-edit JSON");
     assert_eq!(test_edit_report.counts.passed, 2);
-    let te_zl = test_edit_report
-        .zero_link
-        .expect("test-edit zero_link summary");
-    assert_eq!(
-        te_zl.sysroot_bundles_built, 0,
-        "editing tests/t1.rs must NOT rebuild Tier 1 sysroot bundle: {te_zl:?}"
-    );
-    assert_eq!(
-        te_zl.deps_bundles_built, 0,
-        "editing tests/t1.rs must NOT rebuild Tier 2 deps bundle: {te_zl:?}"
-    );
-    assert!(te_zl.hot_links >= 1);
-    assert_eq!(te_zl.fallbacks, 0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let te_zl = test_edit_report
+            .zero_link
+            .expect("test-edit zero_link summary");
+        assert_eq!(
+            te_zl.sysroot_bundles_built, 0,
+            "editing tests/t1.rs must NOT rebuild Tier 1 sysroot bundle: {te_zl:?}"
+        );
+        assert_eq!(
+            te_zl.deps_bundles_built, 0,
+            "editing tests/t1.rs must NOT rebuild Tier 2 deps bundle: {te_zl:?}"
+        );
+        assert!(te_zl.hot_links >= 1);
+        assert_eq!(te_zl.fallbacks, 0);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(test_edit_report.zero_link.is_none());
 
     // 3. Edit `src/lib.rs` (changing length + content so Cargo always detects the edit even
     //    within coarse filesystem mtime granularity) -> STILL 0 bundle rebuilds because selected
@@ -96,19 +112,24 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
     let lib_edit_report: RunReport =
         serde_json::from_slice(&lib_edit.stdout).expect("valid lib-edit JSON");
     assert_eq!(lib_edit_report.counts.failed, 2);
-    let le_zl = lib_edit_report
-        .zero_link
-        .expect("lib-edit zero_link summary");
-    assert_eq!(
-        le_zl.sysroot_bundles_built, 0,
-        "editing src/lib.rs must NOT rebuild Tier 1 sysroot bundle: {le_zl:?}"
-    );
-    assert_eq!(
-        le_zl.deps_bundles_built, 0,
-        "editing src/lib.rs must NOT rebuild Tier 2 deps bundle: {le_zl:?}"
-    );
-    assert!(le_zl.hot_links >= 2);
-    assert_eq!(le_zl.fallbacks, 0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let le_zl = lib_edit_report
+            .zero_link
+            .expect("lib-edit zero_link summary");
+        assert_eq!(
+            le_zl.sysroot_bundles_built, 0,
+            "editing src/lib.rs must NOT rebuild Tier 1 sysroot bundle: {le_zl:?}"
+        );
+        assert_eq!(
+            le_zl.deps_bundles_built, 0,
+            "editing src/lib.rs must NOT rebuild Tier 2 deps bundle: {le_zl:?}"
+        );
+        assert!(le_zl.hot_links >= 2);
+        assert_eq!(le_zl.fallbacks, 0);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(lib_edit_report.zero_link.is_none());
 
     // 4. `galv run --zero-link` builds and runs the binary cleanly.
     fs::write(

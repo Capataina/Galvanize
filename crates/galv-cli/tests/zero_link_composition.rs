@@ -60,12 +60,17 @@ fn zero_link_composes_with_fuse_bins_and_skips_release_profile() {
         cmp.accelerated.timings.binaries_linked,
         cmp.baseline.timings.binaries_linked
     );
-    let zl = cmp
-        .accelerated
-        .zero_link
-        .expect("expected ZeroLinkSummary in composed run");
-    assert!(zl.hot_links >= 1);
-    assert_eq!(zl.fallbacks, 0);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let zl = cmp
+            .accelerated
+            .zero_link
+            .expect("expected ZeroLinkSummary in composed run");
+        assert!(zl.hot_links >= 1);
+        assert_eq!(zl.fallbacks, 0);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(cmp.accelerated.zero_link.is_none());
 
     // 2. `--release` passes straight through to static linking (zero-link disabled).
     let rel = common::run_galv(

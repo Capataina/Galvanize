@@ -32,7 +32,7 @@ use crate::{
     linker_timer::{
         CapturedRustcInvocation, WrapperShims, apply_linker_shim_env, apply_zero_link_env,
         captured_crate_name, detect_host_triple, parse_all_cargo_vv_rustc_invocations,
-        prepare_wrapper_shims,
+        prepare_wrapper_shims, supports_linker_shim,
     },
     stream_scheduler::{
         BinEnvGate, StreamHistory, StreamPlan, StreamScheduler, StreamSubmitHandle,
@@ -204,7 +204,15 @@ pub fn run_vanilla_baseline(
 
     let binaries = parse_compiled_binaries(&output.stdout, selected, opts.integration_only);
     let linker_records = LinkerTimingRecord::read_jsonl(&linker_log);
-    let (link_ms, bytes_written, binaries_linked) = LinkerTimingRecord::summarize(&linker_records);
+    let (link_ms, mut bytes_written, mut binaries_linked) =
+        LinkerTimingRecord::summarize(&linker_records);
+    if binaries_linked == 0 && !supports_linker_shim(host_triple) {
+        binaries_linked = binaries.len();
+        bytes_written = binaries
+            .iter()
+            .map(|b| fs::metadata(&b.executable).map(|m| m.len()).unwrap_or(0))
+            .sum();
+    }
     progress.on_event(ProgressEvent::PhaseSummary {
         phase: "baseline",
         detail: format!(
