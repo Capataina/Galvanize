@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -1341,10 +1341,8 @@ fn append_zl_event(log_path: Option<&Path>, event: &ZeroLinkEvent) {
     let Some(path) = log_path else {
         return;
     };
-    if let Ok(line) = serde_json::to_string(event)
-        && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-    {
-        let _ = writeln!(file, "{line}");
+    if let Ok(line) = serde_json::to_string(event) {
+        crate::linker_timer::append_jsonl_line(path, &line);
     }
 }
 
