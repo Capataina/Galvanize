@@ -1,6 +1,6 @@
 # Galvanize (`galv`)
 
-> **`v0.3.0-dev` live (`--fuse-bins`, `--zero-link`, `--stream`, `galv matrix`)** — Pass #1 (`--fuse-bins`), Pass #2 (`--zero-link` 2-tier `sysroot` + superset `deps` bundles for `build`/`run`/`test`), Pass #3 (`--stream` DAG-pipelined build/test streaming), and the combinatorial `2^N` pass-matrix verifier (`galv matrix`) are implemented and verified with exact 1-for-1 per-test parity. Passes `#4`–`#7` (`--memoize`, `--mmu-rollback`, `--hot-patch`, `--warp-time`), `galv init` (`#10`), and `galv optimize` (`#11`) are tracked on GitHub Issues.
+> **`v0.3.0` live (`--fuse-bins`, `--zero-link`, `--stream`, `galv matrix`)** — Pass #1 (`--fuse-bins`), Pass #2 (`--zero-link` 2-tier `sysroot` + superset `deps` bundles for `build`/`run`/`test`), Pass #3 (`--stream` DAG-pipelined build/test streaming), and the combinatorial `2^N` pass-matrix verifier (`galv matrix`) are implemented and verified with exact 1-for-1 per-test parity. Passes `#4`–`#7` (`--memoize`, `--mmu-rollback`, `--hot-patch`, `--warp-time`), `galv init` (`#10`), and `galv optimize` (`#11`) are tracked on GitHub Issues.
 
 A modular, Cargo-native build, run, and test accelerator for Rust. **Galvanize** (`galv`) eliminates Rust's static-AOT edit/test tax on **100% stable Rust** with zero `Cargo.toml` edits and zero modifications to `--release` builds.
 
@@ -41,7 +41,7 @@ Rust's static ahead-of-time (AOT) compilation model produces ideal production bi
 
 Galvanize attacks this lifecycle as one composable pipeline of independent passes so every repo can run only the passes that measurably speed it up with exact 1-for-1 per-test parity.
 
-## What Ships Today (`v0.3.0-dev`: Passes `#1`–`#3` + `galv matrix`)
+## What Ships Today (`v0.3.0`: Passes `#1`–`#3` + `galv matrix`)
 
 - **Pass #1 — Adaptive sharded binary fusion (`--fuse-bins`, `--fuse-shards auto|N`):** AST-audits every `tests/*.rs` file (including recursive `#[path = "..."]` modules and Cargo feature resolution), partitions compatible targets via size-balanced LPT packing into `1–4` shards, and compiles them with unified Cargo workspace feature unification + per-shard `-C incremental`. Automatically isolates `#![no_std]`, `harness = false`, `#[global_allocator]`, `#[ctor]`/`#[dtor]`, `#[serial]`, `std::env::{set_var, remove_var, set_current_dir, current_exe}`, panic hooks, and global logger setters; Layer-2 surgical re-verification catches hidden third-party global singletons at runtime and caches them in `target/galv/auto-isolate.json`.
 - **Pass #2 — Two-tier zero-link (`--zero-link` for `build`, `run`, `test`):** Replaces redundant per-target static linking with a cached `libgalv_sysroot` + lock-indexed superset/residual `libgalv_deps` `.dylib`/`.so` layer (`deps_index.json` under `.deps-index.lock`, reusing existing bundles when residual is `0`, coverage `>=75%`, or `>=60% && <=64 MB`), keeping upward-closed hot workspace crates on the fast thin link line and failing closed to standard static linking on unsupported targets.
@@ -74,7 +74,7 @@ Every repository verifies **100.00% exact 1-for-1 per-test identity parity** (`o
 | :---: | :--- | :---: | :--- | :--- |
 | 1 | `--fuse-bins` | **Live (`v0.1.0`)** | `test` | Consolidates compatible `tests/*.rs` into adaptive size-balanced shadow shards under `target/galv/` |
 | 2 | `--zero-link` | **Live (`v0.2.0`)** | `build`, `run`, `test` | Splits static links into 2-tier `libgalv_sysroot` + superset-reused `libgalv_deps` bundles + fast hot links |
-| 3 | `--stream` | **Live (`v0.3.0-dev`)** | `test` | Two-gear DAG build/test streaming (`BinEnvGate`, fail-fast + LPT `stream-history.json`, overlapped doctests) |
+| 3 | `--stream` | **Live (`v0.3.0`)** | `test` | Two-gear DAG build/test streaming (`BinEnvGate`, fail-fast + LPT `stream-history.json`, overlapped doctests) |
 | 4 | `--memoize` | Planned (`#5`) | `test` | Fail-closed function IR-hash + coverage + syscall proof cache in `target/galv/proof.db` |
 | 5 | `--mmu-rollback` | Planned (`#6`) | `test` | Hardware dirty-page undo log (`userfaultfd`/`mprotect`) for in-process test isolation |
 | 6 | `--hot-patch` | Planned (`#7`) | `run` | Live function machine-code swap for sub-second `cargo run` reloads |
