@@ -174,10 +174,12 @@ pub enum ParsedArtifactLine {
         pkg_id: String,
         bin_name: String,
         executable: String,
+        fresh: bool,
     },
     TestBinary {
         pkg_id: String,
         binary: CompiledBinary,
+        fresh: bool,
     },
 }
 
@@ -211,11 +213,13 @@ pub fn parse_single_artifact_line(
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
 
+    let fresh = val.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
     if !is_test_profile && target_kinds.contains(&"bin") {
         return Some(ParsedArtifactLine::BinExe {
             pkg_id: pkg.id.clone(),
             bin_name: target_name,
             executable: executable.to_string(),
+            fresh,
         });
     }
 
@@ -256,6 +260,7 @@ pub fn parse_single_artifact_line(
                 fused_mod_map: HashMap::new(),
                 fused_targets: Vec::new(),
             },
+            fresh,
         });
     }
 
@@ -284,6 +289,7 @@ pub fn parse_compiled_binaries(
                 pkg_id,
                 bin_name,
                 executable,
+                ..
             }) => {
                 bin_exes_by_pkg
                     .entry(pkg_id)

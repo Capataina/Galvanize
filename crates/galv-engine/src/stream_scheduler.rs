@@ -490,47 +490,11 @@ impl StreamScheduler {
         self.handle().push(bin);
     }
 
-    /// Atomically pushes a batch of simultaneously released binaries (e.g. from `BinEnvGate`)
-    /// under a single mutex lock before waking workers so the highest-priority binary pops first.
+    /// Atomically pushes a batch of simultaneously released binaries (e.g. from `BinEnvGate` or
+    /// the initial `fresh: true` warm burst) under a single mutex lock before waking workers so
+    /// the highest-priority binary pops first.
     pub fn push_batch(&self, bins: Vec<CompiledBinary>) {
-        if bins.is_empty() || self.shared.cancelled_fast.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.cancelled || guard.closed {
-            return;
-        }
-        let mut pushed_any = false;
-        for bin in bins {
-            let dedup_key = (
-                bin.package_name.clone(),
-                bin.target_name.clone(),
-                bin.executable.clone(),
-            );
-            if !guard.seen_keys.insert(dedup_key) {
-                continue;
-            }
-            let seq = guard.arrival_seq;
-            guard.arrival_seq += 1;
-            guard.total_pushed += 1;
-            let hist_entry = if self.shared.use_history {
-                self.shared
-                    .history
-                    .entries
-                    .get(&StreamHistory::key_for(&bin))
-            } else {
-                None
-            };
-            if hist_entry.is_some() {
-                guard.history_prioritized += 1;
-            }
-            let priority = PriorityKey::for_binary(&bin, hist_entry, seq);
-            guard.heap.push(QueuedBinary { priority, bin });
-            pushed_any = true;
-        }
-        if pushed_any {
-            self.shared.cvar.notify_all();
-        }
+        self.handle().push_batch(bins);
     }
 
     /// Signals that all compilation (Stage 2 + Stage 2c) is finished, shifting the worker pool
@@ -650,6 +614,47 @@ impl StreamSubmitHandle {
         let priority = PriorityKey::for_binary(&bin, hist_entry, seq);
         guard.heap.push(QueuedBinary { priority, bin });
         self.shared.cvar.notify_one();
+    }
+
+    pub fn push_batch(&self, bins: Vec<CompiledBinary>) {
+        if bins.is_empty() || self.shared.cancelled_fast.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cancelled || guard.closed {
+            return;
+        }
+        let mut pushed_any = false;
+        for bin in bins {
+            let dedup_key = (
+                bin.package_name.clone(),
+                bin.target_name.clone(),
+                bin.executable.clone(),
+            );
+            if !guard.seen_keys.insert(dedup_key) {
+                continue;
+            }
+            let seq = guard.arrival_seq;
+            guard.arrival_seq += 1;
+            guard.total_pushed += 1;
+            let hist_entry = if self.shared.use_history {
+                self.shared
+                    .history
+                    .entries
+                    .get(&StreamHistory::key_for(&bin))
+            } else {
+                None
+            };
+            if hist_entry.is_some() {
+                guard.history_prioritized += 1;
+            }
+            let priority = PriorityKey::for_binary(&bin, hist_entry, seq);
+            guard.heap.push(QueuedBinary { priority, bin });
+            pushed_any = true;
+        }
+        if pushed_any {
+            self.shared.cvar.notify_all();
+        }
     }
 }
 

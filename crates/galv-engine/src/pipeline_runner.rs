@@ -2,10 +2,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -958,10 +958,37 @@ fn run_stage2_cargo_streaming(
     let child_stdout = child.stdout.take().expect("piped stdout");
     let child_stderr = child.stderr.take().expect("piped stderr");
 
+    // Buffer already-compiled (`fresh: true`) test binaries emitted in Cargo's sub-millisecond
+    // opening burst and flush them atomically via `push_batch` as soon as Cargo either starts
+    // compiling a stale crate (`Compiling ` on stderr), emits a non-fresh test binary, or reaches
+    // EOF. Prevents a single worker from grabbing an arbitrary fresh test before a higher-priority
+    // previously-failed fresh test arrives 1ms later on stdout.
+    let pending_fresh: Arc<Mutex<Vec<CompiledBinary>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_fresh = Arc::clone(&pending_fresh);
+    let stderr_submit = scheduler.handle();
     let stderr_handle = thread::spawn(move || {
         let mut buf = String::new();
         let mut reader = BufReader::new(child_stderr);
-        let _ = reader.read_to_string(&mut buf);
+        let mut line = String::new();
+        let mut flushed_on_compile = false;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if !flushed_on_compile && line.contains("Compiling ") {
+                        let batch = std::mem::take(
+                            &mut *stderr_fresh.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        if !batch.is_empty() {
+                            stderr_submit.push_batch(batch);
+                        }
+                        flushed_on_compile = true;
+                    }
+                    buf.push_str(&line);
+                }
+            }
+        }
         buf
     });
 
@@ -993,15 +1020,44 @@ fn run_stage2_cargo_streaming(
                 pkg_id,
                 bin_name,
                 executable,
+                fresh,
             }) => {
                 let released = gate.register_bin_exe(&pkg_id, &bin_name, executable);
-                scheduler.push_batch(released.clone());
-                emitted_bins.extend(released);
+                if !released.is_empty() {
+                    emitted_bins.extend(released.iter().cloned());
+                    if fresh {
+                        pending_fresh
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(released);
+                    } else {
+                        let mut batch = std::mem::take(
+                            &mut *pending_fresh.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        batch.extend(released);
+                        scheduler.push_batch(batch);
+                    }
+                }
             }
-            Some(ParsedArtifactLine::TestBinary { pkg_id, binary }) => {
+            Some(ParsedArtifactLine::TestBinary {
+                pkg_id,
+                binary,
+                fresh,
+            }) => {
                 if let Some(ready) = gate.submit_test(&pkg_id, binary) {
-                    scheduler.push(ready.clone());
-                    emitted_bins.push(ready);
+                    emitted_bins.push(ready.clone());
+                    if fresh {
+                        pending_fresh
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(ready);
+                    } else {
+                        let mut batch = std::mem::take(
+                            &mut *pending_fresh.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        batch.push(ready);
+                        scheduler.push_batch(batch);
+                    }
                 }
             }
             None => {}
@@ -1019,7 +1075,10 @@ fn run_stage2_cargo_streaming(
     }
 
     let flushed = gate.flush_all();
-    scheduler.push_batch(flushed.clone());
+    let mut final_batch =
+        std::mem::take(&mut *pending_fresh.lock().unwrap_or_else(|e| e.into_inner()));
+    final_batch.extend(flushed.iter().cloned());
+    scheduler.push_batch(final_batch);
     emitted_bins.extend(flushed);
 
     Ok((emitted_bins, stderr))
