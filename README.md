@@ -4,6 +4,8 @@
 
 A modular, Cargo-native build, run, and test accelerator for Rust. **Galvanize** (`galv`) eliminates Rust's static-AOT edit/test tax on **100% stable Rust** with zero `Cargo.toml` edits and zero modifications to `--release` builds.
 
+**Project & write-ups:** [Overview & benchmarks](https://capataina.dev/galvanize) · [Why Cargo Feels Slow, and What Other Compilers Solved Years Ago](https://capataina.dev/blog/why-cargo-stalls) · [Speeding Up Cargo with Binary Fusion, Zero-Link, and Test Streaming](https://capataina.dev/blog/galvanize-three-passes)
+
 ## Install & Quick Start
 
 ```sh
