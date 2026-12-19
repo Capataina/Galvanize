@@ -56,10 +56,18 @@ fn default_true() -> bool {
     true
 }
 
+/// Resolves the `cargo` executable selected by the parent Cargo dispatch (`$CARGO`, e.g. from
+/// `cargo +nightly galv ...` or an explicit binary path), falling back to `"cargo"` on `PATH`.
+pub fn cargo_program() -> std::ffi::OsString {
+    std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cargo"))
+}
+
 impl WorkspaceGraph {
     /// Runs `cargo metadata --format-version 1 --no-deps` in `cwd` (or against `manifest_path`).
     pub fn load(cwd: &Path, manifest_path: Option<&Path>) -> Result<Self, CoreError> {
-        let mut cmd = Command::new("cargo");
+        let mut cmd = Command::new(cargo_program());
         cmd.arg("metadata")
             .arg("--format-version")
             .arg("1")

@@ -68,7 +68,7 @@ pub fn cargo_base_cmd(
     subcommand: &str,
     target_dir_override: Option<&Path>,
 ) -> Command {
-    let mut cmd = Command::new("cargo");
+    let mut cmd = Command::new(galv_core::workspace_graph::cargo_program());
     cmd.arg(subcommand).current_dir(&opts.cwd);
     if let Some(manifest) = &opts.manifest_path {
         cmd.arg("--manifest-path").arg(manifest);
@@ -740,7 +740,7 @@ pub fn clean_selected_packages(
     target_dir_override: Option<&Path>,
 ) -> Result<(), EngineError> {
     for pkg in selected {
-        let mut cmd = Command::new("cargo");
+        let mut cmd = Command::new(galv_core::workspace_graph::cargo_program());
         cmd.arg("clean")
             .arg("-p")
             .arg(pkg.cargo_pkg_spec())

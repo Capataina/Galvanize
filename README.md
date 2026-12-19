@@ -13,7 +13,7 @@ Eliminates Rust's static-AOT edit/test tax on **100% stable Rust** with zero `Ca
 [![Downloads](https://img.shields.io/crates/d/galv?style=flat-square&color=111111&labelColor=2b2b2b)](https://crates.io/crates/galv)
 [![CI](https://img.shields.io/github/actions/workflow/status/Capataina/Galvanize/ci.yml?branch=main&style=flat-square&label=CI%20%283%20OS%20%2B%2012%20OSS%20repos%29)](https://github.com/Capataina/Galvanize/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-111111?style=flat-square&labelColor=2b2b2b)](LICENSE-MIT)
-[![MSRV](https://img.shields.io/badge/rust-1.85%2B-111111?style=flat-square&labelColor=2b2b2b)](Cargo.toml)
+[![MSRV](https://img.shields.io/badge/rust-1.88%2B-111111?style=flat-square&labelColor=2b2b2b)](Cargo.toml)
 
 [**Project Overview**](https://capataina.dev/galvanize) · [**Why Cargo Stalls (Devlog #1)**](https://capataina.dev/blog/why-cargo-stalls) · [**Three Passes Deep Dive (Devlog #2)**](https://capataina.dev/blog/galvanize-three-passes) · [**Prebuilt Releases**](https://github.com/Capataina/Galvanize/releases) · [**capataina.dev**](https://capataina.dev)
 
@@ -27,7 +27,7 @@ Eliminates Rust's static-AOT edit/test tax on **100% stable Rust** with zero `Ca
 # Fast prebuilt binary (~2s, macOS / Linux / Windows)
 cargo binstall galv
 
-# Or build from crates.io (Rust 1.85+)
+# Or build from crates.io (Rust 1.88+)
 cargo install galv
 
 # Optional: install the coding-agent skill (Claude Code, Codex, Cursor, OpenCode, Antigravity)

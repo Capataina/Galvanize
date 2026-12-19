@@ -22,7 +22,7 @@ Galvanize is a modular, Cargo-native build, run, and test accelerator for **100%
 # Prebuilt binary (~2s on macOS arm64/x86_64, Linux x86_64/arm64, Windows MSVC)
 cargo binstall -y galv
 
-# Or build from crates.io (Rust 1.85+)
+# Or build from crates.io (Rust 1.88+)
 cargo install --locked galv
 ```
 
@@ -34,7 +34,7 @@ In GitHub Actions workflows (`.github/workflows/*.yml`):
     tool: galv
 ```
 
-Both `galv <subcommand>` and `cargo galv <subcommand>` work identically.
+Both `galv <subcommand>` and `cargo galv <subcommand>` work identically (place Cargo flags after the subcommand, e.g. `cargo galv test --frozen`, or select a toolchain via `cargo +nightly galv test`).
 
 ## Agent Workflow: Measure First, Then Run
 
