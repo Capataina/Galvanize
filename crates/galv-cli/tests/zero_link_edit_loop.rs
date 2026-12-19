@@ -44,8 +44,14 @@ fn two_tier_bundles_cache_hit_across_test_and_lib_edits_and_support_galv_run() {
             (1..=2).contains(&cold_zl.sysroot_bundles_built),
             "expected 1-2 shared sysroot bundles (test + optional bin), got: {cold_zl:?}"
         );
-        assert!(cold_zl.sysroot_cache_hits >= 1);
-        assert_eq!(cold_zl.fallbacks, 0);
+        assert_eq!(
+            cold_zl.fallbacks, 0,
+            "unexpected static fallback on cold run: {cold_zl:?}"
+        );
+        assert!(
+            cold_zl.sysroot_cache_hits >= 1,
+            "expected >= 1 sysroot cache hit, got: {cold_zl:?}"
+        );
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert!(cold_report.zero_link.is_none());

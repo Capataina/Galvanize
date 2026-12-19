@@ -35,16 +35,6 @@ pub fn audit_zero_link_workspace(
 
     let ws_count = graph.workspace_crate_names().len();
 
-    if platform == PlatformLinker::Unsupported {
-        return ZeroLinkAudit {
-            active: false,
-            reason_disabled: Some("unsupported platform (macOS/Linux only in v1)".to_string()),
-            platform_label,
-            isolated: Vec::new(),
-            workspace_crates_count: ws_count,
-        };
-    }
-
     if release || profile == Some("release") || profile == Some("bench") {
         return ZeroLinkAudit {
             active: false,
@@ -59,6 +49,16 @@ pub fn audit_zero_link_workspace(
         return ZeroLinkAudit {
             active: false,
             reason_disabled: Some("+crt-static detected in .cargo/config".to_string()),
+            platform_label,
+            isolated: Vec::new(),
+            workspace_crates_count: ws_count,
+        };
+    }
+
+    if platform == PlatformLinker::Unsupported {
+        return ZeroLinkAudit {
+            active: false,
+            reason_disabled: Some("unsupported platform (macOS/Linux only in v1)".to_string()),
             platform_label,
             isolated: Vec::new(),
             workspace_crates_count: ws_count,

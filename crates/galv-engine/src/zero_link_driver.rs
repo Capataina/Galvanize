@@ -1635,9 +1635,16 @@ impl AdvisoryLock {
             unsafe extern "C" {
                 fn flock(fd: i32, operation: i32) -> i32;
             }
-            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
-            if rc != 0 {
-                return Err(format!("flock {} failed", lock_path.display()));
+            loop {
+                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("flock {} failed: {err}", lock_path.display()));
             }
         }
 
