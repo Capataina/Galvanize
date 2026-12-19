@@ -105,12 +105,8 @@ pub fn select_matrix_winner(cells: &[MatrixCell], prefer_edit: bool) -> (String,
             MatrixCellStatus::Passed => {
                 // If `--zero-link` was requested alone and passed through every link with zero
                 // dynamic hot links, do not crown it over baseline on timing noise.
-                if c.passes == [PassId::ZeroLink]
-                    && c.zero_link.as_ref().is_some_and(|zl| zl.hot_links == 0)
-                {
-                    return false;
-                }
-                true
+                !(c.passes == [PassId::ZeroLink]
+                    && c.zero_link.as_ref().is_some_and(|zl| zl.hot_links == 0))
             }
             MatrixCellStatus::ParityMismatch | MatrixCellStatus::Error => false,
         })
